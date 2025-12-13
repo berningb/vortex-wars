@@ -6,4 +6,4 @@ coverage
 .idea
 .vscode
 *.log
-
+.firebase/
