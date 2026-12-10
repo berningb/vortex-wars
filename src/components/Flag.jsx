@@ -65,6 +65,16 @@ const Flag = ({ race, color, seed }) => {
         s.push(<circle key="pupil" cx="50" cy="50" r="4" fill={color} />);
     }
     
+    else if (race === 'infernal') {
+        s.push(<path key="flame" d="M50 8 C70 30 88 28 80 55 C74 76 60 88 50 92 C40 88 26 76 20 55 C12 28 30 30 50 8 Z" fill={color} opacity="0.85" />);
+        s.push(<path key="core" d="M50 38 C60 52 62 66 50 78 C38 66 40 52 50 38 Z" fill="white" opacity="0.7" />);
+    }
+
+    else if (race === 'celestial') {
+        s.push(<circle key="halo" cx="50" cy="50" r="34" fill="none" stroke={color} strokeWidth="4" />);
+        s.push(<path key="star" d="M50 12 L58 40 L88 40 L64 58 L74 88 L50 70 L26 88 L36 58 L12 40 L42 40 Z" fill={color} opacity="0.9" />);
+    }
+
     // Fallback / Unknown
     else {
          s.push(<rect key="base" x="10" y="10" width="80" height="80" fill={color} opacity="0.5" />);

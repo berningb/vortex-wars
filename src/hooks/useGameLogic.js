@@ -1,13 +1,35 @@
-import { useState, useCallback, useEffect, useRef, useMemo } from 'react';
-import { GridGenerator, HexUtils } from 'react-hexgrid';
+import { useState, useEffect, useRef } from 'react';
 import { generateMap } from '../utils/mapGenerator';
 import { RACES } from '../constants/races';
-import { gameService } from '../services/gameService';
+import { territoryAdjacency } from '../utils/mapRoutes';
+import { TERRAIN } from '../utils/terrain';
+import { resolveCombatRoll } from '../utils/combatDice';
+import {
+  readSetupRules,
+  canClaimTerritory,
+  chooseHeadquarters,
+  dealTerritories,
+  getClaimOptions,
+  isSetupClaimable,
+  resolveOpeningPicks
+} from '../utils/openingSetup';
+import { roundSpoils } from '../utils/roundSpoils';
+import { HQ_DROP_COOLDOWN, createDrop, newSupplyState, resolveSupplyDrops, supplyTargets } from '../utils/supplyDrops';
+import {
+  COMMAND_POST_GOAL,
+  advanceLimits,
+  chooseAdvance,
+  isExposed,
+  placeCommandPosts,
+  territoriesAfterAdvance
+} from '../utils/commandPosts';
 
-// Game Constants
+export { defendingDiceCount } from '../utils/combatDice';
+
 const PHASES = {
   SETUP_SELECTION: 'SETUP_SELECTION',
-  SETUP_EXPANSION: 'SETUP_EXPANSION',
+  SETUP_HQ: 'SETUP_HQ',
+  SETUP_DISTRIBUTION: 'SETUP_DISTRIBUTION',
   GAME_LOOP: 'GAME_LOOP',
   GAME_OVER: 'GAME_OVER'
 };
@@ -15,1397 +37,1283 @@ const PHASES = {
 const SUB_PHASES = {
   REINFORCE: 'REINFORCE',
   ATTACK: 'ATTACK',
-  FORTIFY: 'FORTIFY'
+  FORTIFY: 'FORTIFY',
+  SPOILS: 'SPOILS'
 };
 
 const INITIAL_ARMIES = 15;
 const BASE_REINFORCEMENT = 3;
 
-// Helper: Calculate Largest Connected Component size for a player
-const getLargestConnectedGroupSize = (player, allTerritories, adjacencyMap) => {
-    const ownedIds = allTerritories.filter(t => t.owner === player).map(t => t.id);
-    if (ownedIds.length === 0) return 0;
+const startingArmiesFor = (race) => race?.startingArmies ?? INITIAL_ARMIES;
 
-    const visited = new Set();
-    let maxGroupSize = 0;
-    const ownedSet = new Set(ownedIds);
+const raceIdOf = (profiles, playerId) => profiles?.[playerId]?.race?.id || null;
 
-    for (const tId of ownedIds) {
-        if (visited.has(tId)) continue;
-
-        let currentGroupSize = 0;
-        const stack = [tId];
-        visited.add(tId);
-
-        while (stack.length > 0) {
-            const current = stack.pop();
-            currentGroupSize++;
-
-            // Find neighbors that are also owned by player
-            const neighbors = adjacencyMap[current] || [];
-            
-            for (const neighborId of neighbors) {
-                if (ownedSet.has(neighborId) && !visited.has(neighborId)) {
-                    visited.add(neighborId);
-                    stack.push(neighborId);
-                }
-            }
-        }
-        if (currentGroupSize > maxGroupSize) {
-            maxGroupSize = currentGroupSize;
-        }
+const friendlyWithin = (sourceId, owner, steps, territories, adjacency) => {
+  const owned = new Set(territories.filter(t => t.owner === owner).map(t => t.id));
+  const distance = { [sourceId]: 0 };
+  const queue = [sourceId];
+  const found = [];
+  while (queue.length > 0) {
+    const current = queue.shift();
+    if (distance[current] >= steps) continue;
+    for (const nextId of (adjacency[current] || [])) {
+      if (!owned.has(nextId) || distance[nextId] !== undefined) continue;
+      distance[nextId] = distance[current] + 1;
+      found.push(nextId);
+      queue.push(nextId);
     }
-    return maxGroupSize;
+  }
+  return found;
 };
 
-// Helper: Build adjacency map for territories
-const buildAdjacencyMap = (territories, visualHexes) => {
-    const hexToTerritory = {};
-    visualHexes.forEach(h => hexToTerritory[h.id] = h.territoryId);
+const fortifyTargets = (source, raceId, territories, adjacency) => {
+  const targets = friendlyWithin(source.id, source.owner, raceId === 'nomad' ? 3 : 1, territories, adjacency);
+  if (raceId !== 'nomad' || source.terrain !== 'plains') return targets;
 
-    const adjacency = {};
-    territories.forEach(t => adjacency[t.id] = new Set());
-
-    visualHexes.forEach(h => {
-        const myTid = h.territoryId;
-        const neighbors = [
-            { q: h.q + 1, r: h.r - 1, s: h.s },
-            { q: h.q - 1, r: h.r + 1, s: h.s },
-            { q: h.q + 1, r: h.r, s: h.s - 1 },
-            { q: h.q - 1, r: h.r, s: h.s + 1 },
-            { q: h.q, r: h.r + 1, s: h.s - 1 },
-            { q: h.q, r: h.r - 1, s: h.s + 1 }
-        ];
-
-        neighbors.forEach(n => {
-            const nid = `${n.q},${n.r},${n.s}`;
-            const neighborTid = hexToTerritory[nid];
-            if (neighborTid !== undefined && neighborTid !== myTid) {
-                adjacency[myTid].add(neighborTid);
-            }
-        });
-    });
-    
-    const result = {};
-    Object.keys(adjacency).forEach(k => result[k] = Array.from(adjacency[k]));
-    return result;
+  const plains = territories.filter(t => t.terrain === 'plains');
+  return [...new Set([...targets, ...friendlyWithin(source.id, source.owner, 4, plains, adjacency)])];
 };
 
+function recordMycelianConquest(raceState, player, terrain) {
+  const progress = terrain === 'forest' ? 2 : 1;
+  raceState.mycelianConquests[player] = (raceState.mycelianConquests[player] || 0) + progress;
+  if (raceState.mycelianConquests[player] < 3 || raceState.mycelianBonusUsed[player]) return 0;
+  raceState.mycelianBonusUsed[player] = true;
+  return 1;
+}
+
+function getBotFront(state, player) {
+  const byId = new Map(state.territories.map(territory => [territory.id, territory]));
+  return state.territories.filter(territory => territory.owner === player).map(territory => {
+    const enemies = (state.adjacencyMap[territory.id] || [])
+      .map(id => byId.get(id)).filter(neighbor => neighbor && neighbor.owner !== player);
+    const pressure = Math.max(0, ...enemies.map(enemy => enemy.units - territory.units));
+    return { territory, exposed: enemies.length > 0, pressure };
+  });
+}
+
+const freshRaceState = () => ({
+  attackedSinceLastReinforce: {},
+  hasActedBefore: {},
+  specterRecovered: {},
+  mycelianConquests: {},
+  mycelianBonusUsed: {},
+  beachheadUsed: {},
+  foresightUsed: {}
+});
+
+const getConnectedTerritoryTotals = (player, allTerritories, adjacencyMap) => {
+  const owned = new Map(allTerritories.filter(t => t.owner === player).map(t => [t.id, t]));
+  const visited = new Set();
+  let largest = 0;
+  let bestSupply = 0;
+  let outposts = 0;
+
+  for (const tId of owned.keys()) {
+    if (visited.has(tId)) continue;
+
+    let currentGroupSize = 0;
+    let supply = 0;
+    const stack = [tId];
+    visited.add(tId);
+
+    while (stack.length > 0) {
+      const current = stack.pop();
+      currentGroupSize++;
+      supply += TERRAIN[owned.get(current).terrain]?.supply ?? 1;
+      const neighbors = adjacencyMap[current] || [];
+      for (const neighborId of neighbors) {
+        if (owned.has(neighborId) && !visited.has(neighborId)) {
+          visited.add(neighborId);
+          stack.push(neighborId);
+        }
+      }
+    }
+    largest = Math.max(largest, currentGroupSize);
+    bestSupply = Math.max(bestSupply, supply);
+    if (currentGroupSize >= 2) outposts++;
+  }
+  return { largest, bestSupply, outposts };
+};
 
 const getTurnDuration = (phase, subPhase) => {
-    if (phase === PHASES.SETUP_SELECTION) return 15;
-    if (phase === PHASES.SETUP_EXPANSION) return 15;
-    if (phase === PHASES.GAME_LOOP) {
-        if (subPhase === SUB_PHASES.REINFORCE) return 15;
-        if (subPhase === SUB_PHASES.ATTACK) return 30;
-        if (subPhase === SUB_PHASES.FORTIFY) return 15;
-    }
-    return 15;
+  if (phase === PHASES.GAME_LOOP && subPhase === SUB_PHASES.ATTACK) return 30;
+  if (phase === PHASES.GAME_LOOP && subPhase === SUB_PHASES.FORTIFY) return 15;
+  return 15;
 };
 
-export const useGameLogic = (config) => {
-  // Config Defaults
+const getNextPlayer = (current, playerIds) => {
+  const idx = playerIds.indexOf(current);
+  if (idx === -1 || idx === playerIds.length - 1) return playerIds[0];
+  return playerIds[idx + 1];
+};
+
+// A turn cannot pass while this player still has a legal piece to put down.
+const playerMustPlace = (s) => {
+  const player = s.currentPlayer;
+  if (!s.territories || s.territories.length === 0) return false;
+
+  if (s.gamePhase === PHASES.SETUP_SELECTION) {
+    return canClaimTerritory(s, player);
+  }
+
+  if (s.gamePhase === PHASES.SETUP_DISTRIBUTION) {
+    const reserves = s.playerArmies?.[player] || 0;
+    if (reserves <= 0) return false;
+    return s.territories.some(t => t.owner === player);
+  }
+
+  if (s.gamePhase === PHASES.GAME_LOOP && (s.turnSubPhase === SUB_PHASES.REINFORCE || s.turnSubPhase === SUB_PHASES.SPOILS)) {
+    if ((s.reinforcementsAvailable || 0) <= 0) return false;
+    return s.territories.some(t => t.owner === player);
+  }
+
+  return false;
+};
+
+const playerHasAttack = (s, player) => (s.territories || []).some(source => (
+  source.owner === player && source.units > 1 &&
+  (s.adjacencyMap?.[source.id] || []).some(id => {
+    const target = s.territories.find(territory => territory.id === id);
+    return target && target.owner !== player;
+  })
+));
+
+export const useGameLogic = (config, { autoplay = false, suspendAutoplay = false } = {}) => {
   const mapSize = config?.mapSize || 4;
   const botCount = config?.botCount || 1;
-  const isMultiplayer = config?.isMultiplayer || false;
-  const gameId = config?.gameId;
-  const userId = config?.userId;
-  const gameRoomData = config?.gameRoomData; // Passed from GameView
-  
-  // In multiplayer, humanPlayerId comes from gameRoomData
-  // Use a state to track this so it updates when gameRoomData changes
-  const [humanPlayerId, setHumanPlayerId] = useState(() => {
-    if (isMultiplayer && gameRoomData && userId) {
-      const player = gameRoomData.players.find(p => p.userId === userId);
-      return player ? player.playerId : 1;
-    }
-    return 1;
-  });
-  
-  // Update humanPlayerId when gameRoomData changes
-  useEffect(() => {
-    if (isMultiplayer && gameRoomData && userId) {
-      const player = gameRoomData.players.find(p => p.userId === userId);
-      if (player) {
-        setHumanPlayerId(player.playerId);
-      }
-    }
-  }, [isMultiplayer, gameRoomData, userId]);
-  
-  // Track if we're syncing to avoid infinite loops
-  const isSyncingRef = useRef(false);
-  // Track if we've initialized from Firestore state (only do this once)
-  const initializedFromFirestoreRef = useRef(false);
+  const humanPlayerId = 1;
 
-  // Generate Player IDs - for multiplayer, use actual players from gameRoomData
-  const playerIds = useMemo(() => {
-    if (isMultiplayer && gameRoomData && gameRoomData.players) {
-      // Get all player IDs from the game room
-      const ids = new Set(gameRoomData.players.map(p => p.playerId));
-      
-      // Include players who left (have territories but aren't in players list)
-      // These are converted to bots but keep their original playerId
-      if (gameRoomData.gameState && gameRoomData.gameState.territories) {
-        gameRoomData.gameState.territories.forEach(t => {
-          if (t.owner > 0) {
-            ids.add(t.owner);
-          }
-        });
-      }
-      
-      // Add additional bot IDs if any (beyond converted players)
-      if (gameRoomData.botCount > 0) {
-        const activePlayerIds = gameRoomData.players.map(p => p.playerId);
-        const maxPlayerId = Math.max(...activePlayerIds, 0);
-        // Calculate how many new bots to add (total bots - converted bots)
-        const convertedBots = Array.from(ids).filter(id => !activePlayerIds.includes(id)).length;
-        const newBotsNeeded = Math.max(0, gameRoomData.botCount - convertedBots);
-        for (let i = 0; i < newBotsNeeded; i++) {
-          ids.add(maxPlayerId + 1 + i);
-        }
-      }
-      
-      return Array.from(ids).sort((a, b) => a - b);
-    }
-    // Single player - use humanPlayerId + bots
-    const ids = [humanPlayerId];
-    for (let i = 0; i < botCount; i++) {
-      ids.push(2 + i);
-    }
-    return ids;
-  }, [isMultiplayer, gameRoomData, humanPlayerId, botCount]);
+  const playerIds = [humanPlayerId];
+  for (let i = 0; i < botCount; i++) playerIds.push(2 + i);
 
-  // --- STATE INITIALIZATION ---
   const [territories, setTerritories] = useState([]);
   const [visualHexes, setVisualHexes] = useState([]);
   const [adjacencyMap, setAdjacencyMap] = useState({});
   const [playerProfiles, setPlayerProfiles] = useState({});
+  const [currentPlayer, setCurrentPlayer] = useState(humanPlayerId);
+  const [gamePhase, setGamePhase] = useState(PHASES.SETUP_SELECTION);
+  const [turnSubPhase, setTurnSubPhase] = useState(SUB_PHASES.REINFORCE);
+  const [selectedTerritoryId, setSelectedTerritoryId] = useState(null);
+  const [combatLog, setCombatLog] = useState([]);
+  const [playerArmies, setPlayerArmies] = useState(() => {
+    const armies = {};
+    playerIds.forEach(id => { armies[id] = INITIAL_ARMIES; });
+    return armies;
+  });
+  const [reinforcementsAvailable, setReinforcementsAvailable] = useState(0);
+  const [reinforcementBreakdown, setReinforcementBreakdown] = useState(null);
+  const [lastCombatResult, setLastCombatResult] = useState(null);
+  const [gameStartTime, setGameStartTime] = useState(() => Date.now());
+  const [turnStartTime, setTurnStartTime] = useState(() => Date.now());
+  const [elapsedTime, setElapsedTime] = useState(0);
+  const [timeLeft, setTimeLeft] = useState(null);
+  const [lostHeadquarters, setLostHeadquarters] = useState({});
+  const [paused, setPaused] = useState(false);
+  const pausedAt = useRef(null);
+
+  const latestRef = useRef({});
+  const runAIRef = useRef(() => {});
+  const timeoutRef = useRef(() => {});
+  const expiredTurnRef = useRef(null);
+  const combatRollRef = useRef(0);
+  const losingStreakRef = useRef(null);
+  const raceStateRef = useRef(freshRaceState());
+  const roundRef = useRef({ battles: 0, conquests: 0 });
+  const [roundStats, setRoundStats] = useState({ battles: 0, conquests: 0 });
+  const [setupRules, setSetupRules] = useState(() => readSetupRules(config));
+  const [openingPhase, setOpeningPhase] = useState(() => {
+    const rules = readSetupRules(config);
+    if (rules.claimMode === 'random') return 'done';
+    return rules.hiddenOpening ? 'hidden' : 'open';
+  });
+  const [pendingPicks, setPendingPicks] = useState({});
+  const [commandScore, setCommandScore] = useState({});
+  const [winnerId, setWinnerId] = useState(null);
+  const [pendingAdvance, setPendingAdvance] = useState(null);
+  const [supply, setSupply] = useState(newSupplyState);
+  const supplyRef = useRef(supply);
+  const updateSupply = (next) => {
+    supplyRef.current = next;
+    setSupply(next);
+  };
+
+  latestRef.current = {
+    territories,
+    visualHexes,
+    adjacencyMap,
+    playerProfiles,
+    currentPlayer,
+    gamePhase,
+    turnSubPhase,
+    selectedTerritoryId,
+    playerArmies,
+    reinforcementsAvailable,
+    humanPlayerId,
+    playerIds,
+    turnStartTime,
+    setupRules,
+    openingPhase,
+    pendingPicks,
+    commandScore,
+    winnerId,
+    pendingAdvance
+  };
+
+  const commit = (partial) => {
+    latestRef.current = { ...latestRef.current, ...partial };
+  };
+
+  const pushLog = (msg) => {
+    setCombatLog(prev => [{ msg, id: Date.now() + Math.random() }, ...prev].slice(0, 50));
+  };
+
+  const pause = () => {
+    if (pausedAt.current !== null) return;
+    pausedAt.current = Date.now();
+    setPaused(true);
+  };
+
+  const resume = () => {
+    if (pausedAt.current === null) return;
+    const delay = Date.now() - pausedAt.current;
+    pausedAt.current = null;
+    setTurnStartTime(start => start + delay);
+    setGameStartTime(start => start + delay);
+    setPaused(false);
+  };
+
+  const labelFor = pid => autoplay
+    ? latestRef.current.playerProfiles[pid]?.race.name || 'Commander'
+    : pid === humanPlayerId ? 'You' : playerProfiles[pid]?.name || `Bot ${pid - 1}`;
 
   useEffect(() => {
-    // For multiplayer, use the game state from Firestore if available (only once on initial load)
-    if (isMultiplayer && config?.initialGameState && !initializedFromFirestoreRef.current) {
-      const state = config.initialGameState;
-      if (state.territories && state.visualHexes && state.territories.length > 0) {
-        initializedFromFirestoreRef.current = true;
-        setTerritories(state.territories);
-        setVisualHexes(state.visualHexes);
-        setAdjacencyMap(buildAdjacencyMap(state.territories, state.visualHexes));
-        return; // Don't generate new map for multiplayer
-      }
-    }
-    
-    // Skip if already initialized from Firestore
-    if (isMultiplayer && initializedFromFirestoreRef.current) {
-      return;
-    }
-    
-    // Single player or initial setup - generate map
     let data;
     if (config?.initialMapData) {
-        data = config.initialMapData;
+      data = config.initialMapData;
     } else {
-        data = generateMap(mapSize, config?.mapShape || 'IRREGULAR');
+      data = generateMap(mapSize, config?.mapShape || 'IRREGULAR');
     }
-    
-    setTerritories(data.territories.map(t => ({
-        ...t,
-        owner: 0,
-        units: 0
-    })));
-    
+
+    const rules = readSetupRules(config);
+    if (rules.commandPosts) data = placeCommandPosts(data);
+    const adjacency = territoryAdjacency(data.territories, data.visualHexes, data.routes);
+    let nextTerritories = data.territories.map(t => ({ ...t, owner: 0, units: 0, isHeadquarters: false }));
+    let phase = PHASES.SETUP_SELECTION;
+    let opening = rules.hiddenOpening ? 'hidden' : 'open';
+    const startInCombat = autoplay && config?.demoStartInCombat;
+    const startSubPhase = startInCombat ? SUB_PHASES.ATTACK : SUB_PHASES.REINFORCE;
+    if (startInCombat) {
+      nextTerritories = data.territories;
+      phase = PHASES.GAME_LOOP;
+      opening = 'done';
+    } else if (rules.claimMode === 'random') {
+      nextTerritories = dealTerritories(nextTerritories, playerIds);
+      phase = rules.headquarters ? PHASES.SETUP_HQ : PHASES.SETUP_DISTRIBUTION;
+      opening = 'done';
+    }
+    setTerritories(nextTerritories);
     setVisualHexes(data.visualHexes);
-    setAdjacencyMap(buildAdjacencyMap(data.territories, data.visualHexes));
-    
-    // Only set profiles if not multiplayer (multiplayer profiles come from Firestore)
-    if (!isMultiplayer) {
-      const profiles = {};
-      playerIds.forEach(pid => {
-          let race;
-          let selectedSkins = null;
-          if (pid === humanPlayerId) {
-              const selectedRaceId = config?.playerRace || 'human';
-              race = RACES.find(r => r.id === selectedRaceId) || RACES[0];
-              selectedSkins = config?.selectedSkins || null;
-          } else {
-              const availableRaces = RACES.filter(r => !r.isLocked);
-              race = availableRaces[Math.floor(Math.random() * availableRaces.length)];
-          }
+    setAdjacencyMap(adjacency);
+    setSetupRules(rules);
+    setOpeningPhase(opening);
+    setPendingPicks({});
+    setLostHeadquarters({});
+    setCommandScore({});
+    updateSupply(newSupplyState());
+    setWinnerId(null);
+    setPendingAdvance(null);
 
-          profiles[pid] = {
-              id: pid,
-              isBot: pid !== humanPlayerId,
-              race: race,
-              name: pid === humanPlayerId ? 'Commander' : `Bot ${pid - 1}`,
-              selectedSkins: selectedSkins
-          };
-      });
-      setPlayerProfiles(profiles);
-    }
-
-  }, [config?.initialMapData, isMultiplayer, mapSize, config?.mapShape, humanPlayerId, config?.playerRace, playerIds]);
-
-  // Initialize player profiles from gameRoomData if available (for multiplayer)
-  const profilesInitializedRef = useRef(false);
-  useEffect(() => {
-    if (isMultiplayer && gameRoomData && gameRoomData.players && !profilesInitializedRef.current) {
-      profilesInitializedRef.current = true;
-      const profiles = {};
-      const activePlayerIds = new Set(gameRoomData.players.map(p => p.playerId));
-      
-      // Add all active human players
-      gameRoomData.players.forEach(player => {
-        const race = RACES.find(r => r.id === player.race) || RACES[0];
-        profiles[player.playerId] = {
-          id: player.playerId,
-          isBot: false,
-          race: race,
-          name: player.displayName,
-          selectedSkins: player.selectedSkins || null
-        };
-      });
-      
-      // Check for players who left (have territories but aren't in players list)
-      if (gameRoomData.gameState && gameRoomData.gameState.territories) {
-        const territoryOwners = new Set(
-          gameRoomData.gameState.territories
-            .map(t => t.owner)
-            .filter(owner => owner > 0)
-        );
-        
-        console.log('Initial setup - Checking for leaving players:', {
-          activePlayerIds: Array.from(activePlayerIds),
-          territoryOwners: Array.from(territoryOwners)
-        });
-        
-        territoryOwners.forEach(playerId => {
-          // Only convert if playerId is NOT in active players list
-          if (!activePlayerIds.has(playerId) && !profiles[playerId]) {
-            // This player left - convert to bot
-            console.log(`Initial setup: Converting leaving player ${playerId} to bot (not in active players: ${Array.from(activePlayerIds).join(', ')})`);
-            const availableRaces = RACES.filter(r => !r.isLocked);
-            const race = availableRaces[Math.floor(Math.random() * availableRaces.length)];
-            profiles[playerId] = {
-              id: playerId,
-              isBot: true,
-              race: race,
-              name: `Bot ${playerId - 1}`
-            };
-          }
-        });
-      }
-      
-      // Add additional bots if any (beyond converted players)
-      if (gameRoomData.botCount > 0) {
+    const profiles = {};
+    playerIds.forEach(pid => {
+      let race;
+      if (autoplay && config?.demoRaces?.[pid - 1]) {
+        race = RACES.find(r => r.id === config.demoRaces[pid - 1]) || RACES[0];
+      } else if (pid === humanPlayerId) {
+        race = RACES.find(r => r.id === (config?.playerRace || 'human')) || RACES[0];
+      } else {
         const availableRaces = RACES.filter(r => !r.isLocked);
-        const maxPlayerId = gameRoomData.players.length > 0 ? Math.max(...gameRoomData.players.map(p => p.playerId), 0) : 0;
-        const existingBotIds = Object.keys(profiles)
-          .map(pid => parseInt(pid))
-          .filter(pid => profiles[pid]?.isBot);
-        const maxExistingBotId = existingBotIds.length > 0 ? Math.max(...existingBotIds) : maxPlayerId;
-        
-        const existingBotCount = existingBotIds.length;
-        const newBotsNeeded = Math.max(0, gameRoomData.botCount - existingBotCount);
-        
-        for (let i = 0; i < newBotsNeeded; i++) {
-          const botId = maxExistingBotId + 1 + i;
-          const race = availableRaces[Math.floor(Math.random() * availableRaces.length)];
-          profiles[botId] = {
-            id: botId,
-            isBot: true,
-            race: race,
-            name: `Bot ${botId - 1}`
-          };
-        }
+        race = availableRaces[Math.floor(Math.random() * availableRaces.length)];
       }
-      
-      // Only update profiles if they've actually changed to avoid unnecessary re-renders
-      const profilesStr = JSON.stringify(profiles);
-      const currentProfilesStr = JSON.stringify(playerProfiles);
-      
-      if (profilesStr !== currentProfilesStr) {
-        console.log('Updating player profiles:', profiles);
-        setPlayerProfiles(profiles);
-      }
-    }
-  }, [isMultiplayer, gameId]);
-
-  // Multiplayer: Sync state from Firestore
-  useEffect(() => {
-    if (!isMultiplayer || !gameId) return;
-
-    const unsubscribe = gameService.subscribeToGame(gameId, (game) => {
-      // If game was deleted, don't process updates
-      if (!game) {
-        console.log('Game document was deleted');
-        return;
-      }
-      
-      if (!game.gameState) return;
-      
-      // Don't process updates if we're currently syncing our own changes
-      // This prevents overwriting our own updates before they're saved
-      if (isSyncingRef.current) return;
-      
-      // Handle initial load separately
-      if (!initializedFromFirestoreRef.current && game.gameState.territories && game.gameState.territories.length > 0) {
-        initializedFromFirestoreRef.current = true;
-        setTerritories(game.gameState.territories);
-        if (game.gameState.visualHexes) {
-          setVisualHexes(game.gameState.visualHexes);
-          setAdjacencyMap(buildAdjacencyMap(game.gameState.territories, game.gameState.visualHexes));
-        }
-      }
-      
-      // Update territories if they exist (only after initial load, to avoid overwriting during sync)
-      if (initializedFromFirestoreRef.current && game.gameState.territories) {
-        setTerritories(game.gameState.territories);
-      }
-      
-      // Update game state - ALWAYS use Firestore as source of truth in multiplayer
-      // Use functional updates to ensure we're using the latest state
-      if (game.gameState.currentPlayer !== undefined) {
-        setCurrentPlayer(prev => {
-          // Only update if different to avoid unnecessary re-renders
-          if (prev !== game.gameState.currentPlayer) {
-            return game.gameState.currentPlayer;
-          }
-          return prev;
-        });
-      }
-      if (game.gameState.gamePhase) {
-        setGamePhase(prev => prev !== game.gameState.gamePhase ? game.gameState.gamePhase : prev);
-      }
-      if (game.gameState.turnSubPhase !== undefined) {
-        setTurnSubPhase(prev => prev !== game.gameState.turnSubPhase ? game.gameState.turnSubPhase : prev);
-      }
-      if (game.gameState.selectedTerritoryId !== undefined) {
-        setSelectedTerritoryId(prev => prev !== game.gameState.selectedTerritoryId ? game.gameState.selectedTerritoryId : prev);
-      }
-      if (game.gameState.combatLog) {
-        setCombatLog(game.gameState.combatLog);
-      }
-      if (game.gameState.playerArmies) {
-        setPlayerArmies(prev => {
-          // Deep compare to avoid unnecessary updates
-          const currentStr = JSON.stringify(prev);
-          const newStr = JSON.stringify(game.gameState.playerArmies);
-          return currentStr !== newStr ? game.gameState.playerArmies : prev;
-        });
-      }
-      if (game.gameState.reinforcementsAvailable !== undefined) {
-        setReinforcementsAvailable(prev => prev !== game.gameState.reinforcementsAvailable ? game.gameState.reinforcementsAvailable : prev);
-      }
-      if (game.gameState.lastCombatResult !== undefined) {
-        setLastCombatResult(game.gameState.lastCombatResult);
-      }
-      if (game.gameState.gameStartTime) {
-          setGameStartTime(game.gameState.gameStartTime);
-      }
-      if (game.gameState.turnStartTime) {
-          setTurnStartTime(game.gameState.turnStartTime);
-      }
-      
-      // Update player profiles from game room data (always update to get latest player info)
-      if (game.players) {
-        const profiles = {};
-        const activePlayerIds = new Set(game.players.map(p => p.playerId));
-        
-        // First, add all active human players
-        game.players.forEach(player => {
-          const race = RACES.find(r => r.id === player.race) || RACES[0];
-          profiles[player.playerId] = {
-            id: player.playerId,
-            isBot: false,
-            race: race,
-            name: player.displayName,
-            selectedSkins: player.selectedSkins || null
-          };
-        });
-        
-        // Check for players who left (have territories but aren't in players list)
-        // Convert them to bots - ALWAYS use gameState territories as source of truth
-        const territoriesToCheck = game.gameState?.territories || territories;
-        if (territoriesToCheck && territoriesToCheck.length > 0) {
-          const territoryOwners = new Set(
-            territoriesToCheck
-              .map(t => t.owner)
-              .filter(owner => owner > 0) // Exclude neutral territories
-          );
-          
-          // Debug: Log what we're checking (only log once to avoid spam)
-          const shouldLog = !playerProfiles || Object.keys(playerProfiles).length === 0 || 
-                           !territoryOwners.has(1) || playerProfiles[1]?.isBot !== true;
-          
-          if (shouldLog) {
-            console.log('Checking for leaving players:', {
-              activePlayerIds: Array.from(activePlayerIds),
-              territoryOwners: Array.from(territoryOwners),
-              currentProfiles: Object.keys(profiles),
-              existingPlayerProfiles: playerProfiles ? Object.keys(playerProfiles) : []
-            });
-          }
-          
-          territoryOwners.forEach(playerId => {
-            // Only convert if playerId is NOT in active players list
-            if (!activePlayerIds.has(playerId)) {
-              // This player left - convert to bot
-              // Always preserve existing bot profile if it exists, otherwise create new one
-              const existingProfile = playerProfiles[playerId];
-              
-              if (existingProfile && existingProfile.isBot) {
-                // Profile already exists as bot - preserve it
-                profiles[playerId] = existingProfile;
-              } else {
-                // Create new bot profile or update existing human profile to bot
-                if (shouldLog) {
-                  console.log(`Converting leaving player ${playerId} to bot (not in active players: ${Array.from(activePlayerIds).join(', ')})`);
-                }
-                
-                const race = existingProfile?.race 
-                  ? (RACES.find(r => r.id === existingProfile.race) || RACES[0])
-                  : RACES[Math.floor(Math.random() * RACES.filter(r => !r.isLocked).length)];
-                
-                profiles[playerId] = {
-                  id: playerId,
-                  isBot: true,
-                  race: race,
-                  name: `Bot ${playerId - 1}`
-                };
-              }
-            }
-          });
-        }
-        
-        // Add additional bots if any (beyond converted players)
-        if (game.botCount > 0) {
-          const availableRaces = RACES.filter(r => !r.isLocked);
-          const maxPlayerId = game.players.length > 0 ? Math.max(...game.players.map(p => p.playerId), 0) : 0;
-          const existingBotIds = Object.keys(profiles)
-            .map(pid => parseInt(pid))
-            .filter(pid => profiles[pid]?.isBot);
-          const maxExistingBotId = existingBotIds.length > 0 ? Math.max(...existingBotIds) : maxPlayerId;
-          
-          // Calculate how many new bots to add (total bots - existing bots)
-          const existingBotCount = existingBotIds.length;
-          const newBotsNeeded = Math.max(0, game.botCount - existingBotCount);
-          
-          for (let i = 0; i < newBotsNeeded; i++) {
-            const botId = maxExistingBotId + 1 + i;
-            const race = availableRaces[Math.floor(Math.random() * availableRaces.length)];
-            profiles[botId] = {
-              id: botId,
-              isBot: true,
-              race: race,
-              name: `Bot ${botId - 1}`
-            };
-          }
-        }
-        
-        setPlayerProfiles(profiles);
-      }
-    });
-
-    return () => unsubscribe();
-  }, [isMultiplayer, gameId]);
-
-  // Initialize state from Firestore if multiplayer, otherwise use defaults
-  const getInitialState = () => {
-    if (isMultiplayer && config?.initialGameState) {
-      const state = config.initialGameState;
-      // In multiplayer, ALWAYS use Firestore state as source of truth
-      return {
-        currentPlayer: state.currentPlayer !== undefined ? state.currentPlayer : 1,
-        gamePhase: state.gamePhase || PHASES.SETUP_SELECTION,
-        turnSubPhase: state.turnSubPhase !== undefined ? state.turnSubPhase : null,
-        selectedTerritoryId: state.selectedTerritoryId || null,
-        combatLog: state.combatLog || [],
-        playerArmies: state.playerArmies || (() => {
-          const armies = {};
-          playerIds.forEach(id => armies[id] = INITIAL_ARMIES);
-          return armies;
-        })(),
-        reinforcementsAvailable: state.reinforcementsAvailable !== undefined ? state.reinforcementsAvailable : 0,
-        lastCombatResult: state.lastCombatResult || null,
-        isCombatCooldown: false,
-        gameStartTime: state.gameStartTime || Date.now(),
-        turnStartTime: state.turnStartTime || Date.now()
+      profiles[pid] = {
+        id: pid,
+        isBot: autoplay || pid !== humanPlayerId,
+        race,
+        name: pid === humanPlayerId ? (config?.commanderName || 'Commander') : `Bot ${pid - 1}`,
+        selectedSkins: pid === humanPlayerId ? {
+          ...(config?.selectedSkins || {}),
+          shape: config?.emblemShape || 'shape-circle'
+        } : null
       };
-    }
-    return {
-      currentPlayer: humanPlayerId,
-      gamePhase: PHASES.SETUP_SELECTION,
-      turnSubPhase: SUB_PHASES.REINFORCE,
-      selectedTerritoryId: null,
-      combatLog: [],
-      playerArmies: (() => {
-        const armies = {};
-        playerIds.forEach(id => armies[id] = INITIAL_ARMIES);
-        return armies;
-      })(),
-      reinforcementsAvailable: 0,
-      lastCombatResult: null,
-      isCombatCooldown: false,
-      gameStartTime: Date.now(),
-      turnStartTime: Date.now()
-    };
-  };
-
-  const initialState = getInitialState();
-  const [currentPlayer, setCurrentPlayer] = useState(initialState.currentPlayer);
-  const [gamePhase, setGamePhase] = useState(initialState.gamePhase);
-  const [turnSubPhase, setTurnSubPhase] = useState(initialState.turnSubPhase);
-  const [selectedTerritoryId, setSelectedTerritoryId] = useState(initialState.selectedTerritoryId);
-  const [combatLog, setCombatLog] = useState(initialState.combatLog);
-  const [playerArmies, setPlayerArmies] = useState(initialState.playerArmies);
-  const [reinforcementsAvailable, setReinforcementsAvailable] = useState(initialState.reinforcementsAvailable);
-  const [lastCombatResult, setLastCombatResult] = useState(initialState.lastCombatResult);
-  const [isCombatCooldown, setIsCombatCooldown] = useState(initialState.isCombatCooldown);
-  const [gameStartTime, setGameStartTime] = useState(initialState.gameStartTime);
-  const [turnStartTime, setTurnStartTime] = useState(initialState.turnStartTime);
-  const [elapsedTime, setElapsedTime] = useState(0); 
-  const [timeLeft, setTimeLeft] = useState(0);
-
-  // Store playerColors ref to preserve it across syncs
-  const playerColorsRef = useRef(null);
-  
-  // Initialize playerColors ref from gameState
-  useEffect(() => {
-    if (isMultiplayer && config?.initialGameState?.playerColors) {
-      playerColorsRef.current = config.initialGameState.playerColors;
-    }
-  }, [isMultiplayer, config?.initialGameState?.playerColors]);
-  
-  // Helper function to sync state to Firestore (called manually after actions)
-  // Accepts optional state overrides to use latest values instead of stale closure values
-  const syncToFirestore = useCallback((stateOverrides = {}) => {
-    if (!isMultiplayer || !gameId) return;
-    
-    // Don't sync if already syncing (unless we're continuing a sync that was started)
-    if (isSyncingRef.current && Object.keys(stateOverrides).length === 0) return;
-    
-    // Set sync flag if not already set (may have been set before state updates)
-    if (!isSyncingRef.current) {
-      isSyncingRef.current = true;
-    }
-    
-    const currentState = {
-      territories: stateOverrides.territories ?? territories,
-      visualHexes: stateOverrides.visualHexes ?? visualHexes,
-      gamePhase: stateOverrides.gamePhase ?? gamePhase,
-      turnSubPhase: stateOverrides.turnSubPhase ?? turnSubPhase,
-      currentPlayer: stateOverrides.currentPlayer ?? currentPlayer,
-      selectedTerritoryId: stateOverrides.selectedTerritoryId ?? selectedTerritoryId,
-      combatLog: stateOverrides.combatLog ?? combatLog,
-      playerArmies: stateOverrides.playerArmies ?? playerArmies,
-      reinforcementsAvailable: stateOverrides.reinforcementsAvailable ?? reinforcementsAvailable,
-      lastCombatResult: stateOverrides.lastCombatResult ?? lastCombatResult,
-      gameStartTime: stateOverrides.gameStartTime ?? gameStartTime,
-      turnStartTime: stateOverrides.turnStartTime ?? turnStartTime,
-      // Always preserve playerColors if it exists in ref
-      ...(playerColorsRef.current && { playerColors: playerColorsRef.current })
-    };
-    
-    // Update Firestore asynchronously
-    gameService.updateGameState(gameId, currentState)
-      .then(() => {
-        // Small delay to prevent rapid syncing
-        setTimeout(() => {
-          isSyncingRef.current = false;
-        }, 50);
-      })
-      .catch(err => {
-        console.error('Failed to sync game state:', err);
-        // If game document doesn't exist, don't keep trying to sync
-        if (err.code === 'not-found' || err.message?.includes('No document to update')) {
-          console.log('Game document no longer exists, stopping sync attempts');
-        }
-        isSyncingRef.current = false;
-      });
-  }, [isMultiplayer, gameId, territories, visualHexes, gamePhase, turnSubPhase, currentPlayer, selectedTerritoryId, combatLog, playerArmies, reinforcementsAvailable, lastCombatResult]);
-
-  // Store sync function in ref so it can be called from state setters
-  const syncToFirestoreRef = useRef(syncToFirestore);
-  useEffect(() => {
-    syncToFirestoreRef.current = syncToFirestore;
-  }, [syncToFirestore]);
-
-  // --- AUTO-TRANSITION FROM REINFORCE TO ATTACK ---
-  useEffect(() => {
-    if (gamePhase === PHASES.GAME_LOOP && 
-        turnSubPhase === SUB_PHASES.REINFORCE && 
-        reinforcementsAvailable === 0 &&
-        currentPlayer === humanPlayerId) {
-      setTurnSubPhase(SUB_PHASES.ATTACK);
-      setTurnStartTime(Date.now());
-      if (isMultiplayer && gameId) {
-          setTimeout(() => {
-             syncToFirestore({
-                 turnSubPhase: SUB_PHASES.ATTACK,
-                 turnStartTime: Date.now()
-             });
-          }, 0);
-      }
-    }
-  }, [reinforcementsAvailable, turnSubPhase, gamePhase, currentPlayer, humanPlayerId, isMultiplayer, gameId]);
-
-  // --- AI LOGIC TRIGGER ---
-  useEffect(() => {
-    // Only trigger AI for actual bots, not other human players in multiplayer
-    const currentProfile = playerProfiles[currentPlayer];
-    const isCurrentPlayerBot = currentProfile?.isBot === true;
-    
-    console.log('AI Trigger Check:', {
-      currentPlayer,
-      currentProfile,
-      isBot: isCurrentPlayerBot,
-      territoriesLength: territories.length,
-      gamePhase,
-      turnSubPhase
     });
-    
-    if (isCurrentPlayerBot && territories.length > 0) {
-      console.log(`Triggering AI turn for bot player ${currentPlayer}`);
-      const timer = setTimeout(() => {
-        handleAITurn(currentPlayer);
-      }, 1000);
-      return () => clearTimeout(timer);
-    }
-  }, [currentPlayer, gamePhase, turnSubPhase, reinforcementsAvailable, territories, playerProfiles]);
+    setPlayerProfiles(profiles);
 
-  const getNextPlayer = (current) => {
-      const idx = playerIds.indexOf(current);
-      if (idx === -1 || idx === playerIds.length - 1) return playerIds[0];
-      return playerIds[idx + 1];
-  };
-
-  const endTurn = () => {
-    const nextPlayer = getNextPlayer(currentPlayer);
-    startTurn(nextPlayer);
-  };
-  
-  const startTurn = (player, forceGameLoop = false) => {
-      // Check if we're in game loop phase, or if we're forcing it (for setup->game transition)
-      if (gamePhase === PHASES.GAME_LOOP || forceGameLoop) {
-        const playerTerritories = territories.filter(t => t.owner === player);
-        
-        if (playerTerritories.length === 0) {
-             const nextNext = getNextPlayer(player);
-             const alivePlayers = playerIds.filter(pid => territories.some(t => t.owner === pid));
-             if (alivePlayers.length <= 1) {
-                 setGamePhase(PHASES.GAME_OVER);
-                 setCombatLog(prev => [{ msg: `GAME OVER! Winner: ${alivePlayers[0] === humanPlayerId ? 'You' : `Bot ${alivePlayers[0]-1}`}`, id: Date.now() + Math.random() }, ...prev]);
-                 return;
-             }
-
-             if (nextNext !== player) { 
-                 startTurn(nextNext, forceGameLoop);
-                 return;
-             }
-        }
-
-        const maxConnected = getLargestConnectedGroupSize(player, territories, adjacencyMap);
-        const territoryBonus = Math.floor(maxConnected / 3); 
-        const totalReinforcements = Math.max(3, BASE_REINFORCEMENT + territoryBonus);
-
-        setReinforcementsAvailable(totalReinforcements);
-        setTurnSubPhase(SUB_PHASES.REINFORCE);
-        setCurrentPlayer(player);
-        setTurnStartTime(Date.now());
-        setCombatLog(prev => [{ 
-            msg: `${player === humanPlayerId ? 'Player' : `Bot ${player-1}`} turn. +${totalReinforcements} Armies`, 
-            id: Date.now() + Math.random()
-        }, ...prev]);
-      } else {
-          setCurrentPlayer(player);
-          setTurnStartTime(Date.now());
-      }
-      
-      // Sync to Firestore after state updates
-      if (isMultiplayer && gameId) {
-        setTimeout(() => {
-          if (!isSyncingRef.current) {
-            // Need to pass turnStartTime explicitly because state update might not be ready in closure
-            syncToFirestore({
-                turnStartTime: Date.now(),
-                currentPlayer: player,
-                gamePhase: (gamePhase === PHASES.GAME_LOOP || forceGameLoop) ? PHASES.GAME_LOOP : gamePhase,
-                turnSubPhase: (gamePhase === PHASES.GAME_LOOP || forceGameLoop) ? SUB_PHASES.REINFORCE : turnSubPhase,
-                reinforcementsAvailable: (gamePhase === PHASES.GAME_LOOP || forceGameLoop) ? Math.max(3, BASE_REINFORCEMENT + Math.floor(getLargestConnectedGroupSize(player, territories, adjacencyMap) / 3)) : reinforcementsAvailable
-            });
-          }
-        }, 100);
-      }
-  };
-
-  const handleAITurn = (botId) => {
-    if (gamePhase === PHASES.SETUP_SELECTION) {
-      const neutral = territories.filter(t => t.owner === 0);
-      if (neutral.length > 0) {
-        const random = neutral[Math.floor(Math.random() * neutral.length)];
-        handleSetupSelection(random.id, botId);
-      }
-    } 
-    else if (gamePhase === PHASES.SETUP_EXPANSION) {
-      handleAIExpansion(botId);
-    }
-    else if (gamePhase === PHASES.GAME_LOOP) {
-       handleAIGameLoop(botId);
-    }
-  };
-
-  const handleAIExpansion = (botId) => {
-      const myTerrs = territories.filter(t => t.owner === botId);
-      if (myTerrs.length === 0) { checkSetupPhaseEnd(); return; }
-
-      let expanded = false;
-      const shuffled = [...myTerrs].sort(() => Math.random() - 0.5);
-
-      for (const t of shuffled) {
-          const neighbors = adjacencyMap[t.id] || [];
-          const neutralNeighbors = neighbors
-                .map(nid => territories.find(x => x.id === nid))
-                .filter(n => n && n.owner === 0);
-          
-          if (neutralNeighbors.length > 0) {
-              handleSetupExpansion(neutralNeighbors[0].id, botId);
-              expanded = true;
-              break;
-          }
-      }
-
-      if (!expanded) {
-          const random = myTerrs[Math.floor(Math.random() * myTerrs.length)];
-          handleSetupExpansion(random.id, botId);
-      }
-  };
-
-  const handleAIGameLoop = (botId) => {
-      if (turnSubPhase === SUB_PHASES.REINFORCE) {
-          if (reinforcementsAvailable > 0) {
-              const myTerrs = territories.filter(t => t.owner === botId);
-              if (myTerrs.length > 0) {
-                  const random = myTerrs[Math.floor(Math.random() * myTerrs.length)];
-                  handleReinforcementClick(random.id, botId);
-              } else {
-                  setTurnSubPhase(SUB_PHASES.ATTACK);
-              }
-          } else {
-              setTurnSubPhase(SUB_PHASES.ATTACK);
-          }
-          return;
-      }
-
-      if (turnSubPhase === SUB_PHASES.ATTACK) {
-          const myTerrs = territories.filter(t => t.owner === botId && t.units > 1);
-          let attacked = false;
-
-          for (const t of myTerrs) {
-              const neighborIds = adjacencyMap[t.id] || [];
-              const targets = neighborIds
-                    .map(nid => territories.find(x => x.id === nid))
-                    .filter(n => n && n.owner !== botId);
-              
-              for (const target of targets) {
-                  if (target.owner === 0 || target.units === 0) {
-                      handleAttack(t.id, target.id, botId);
-                      attacked = true;
-                      break;
-                  }
-                  if (t.units > target.units + 1) {
-                      handleAttack(t.id, target.id, botId);
-                      attacked = true;
-                      break; 
-                  }
-              }
-              if (attacked) break;
-          }
-          
-          if (!attacked) {
-             setTurnSubPhase(SUB_PHASES.FORTIFY);
-          }
-          return;
-      }
-
-      if (turnSubPhase === SUB_PHASES.FORTIFY) {
-          endTurn();
-      }
-  };
-
-  const handleTerritoryClick = useCallback((tId) => {
-    // Never allow clicks if it's not this player's turn
-    if (currentPlayer !== humanPlayerId) return;
-    
-    if (gamePhase === PHASES.SETUP_SELECTION) {
-      handleSetupSelection(tId, humanPlayerId);
-    } 
-    else if (gamePhase === PHASES.SETUP_EXPANSION) {
-      const target = territories.find(t => t.id === tId);
-      if (!target) return;
-      handleSetupExpansion(tId, humanPlayerId);
-    }
-    else if (gamePhase === PHASES.GAME_LOOP) {
-      handleGameLoopClick(tId);
-    }
-  }, [isMultiplayer, currentPlayer, humanPlayerId, gamePhase, turnSubPhase, selectedTerritoryId, territories, playerArmies, reinforcementsAvailable]);
-
-  const handleSetupSelection = (tId, player) => {
-    // Enforce strict turn order for setup selection
-    if (player !== currentPlayer) return;
-
-    const target = territories.find(t => t.id === tId);
-    if (!target || target.owner !== 0) return;
-
-    const newTerritories = territories.map(t => 
-      t.id === tId ? { ...t, owner: player, units: 1 } : t
-    );
-    
-    const updatedArmies = { ...playerArmies, [player]: playerArmies[player] - 1 };
-    const isLastPlayer = player === playerIds[playerIds.length - 1];
-    const nextPhase = isLastPlayer ? PHASES.SETUP_EXPANSION : gamePhase;
-    const nextPlayer = isLastPlayer ? playerIds[0] : getNextPlayer(player);
-    
-    // Set sync flag BEFORE updating state to prevent subscription from overwriting
-    if (isMultiplayer && gameId) {
-      isSyncingRef.current = true;
-    }
-    
-    // Update all state at once
-    setTerritories(newTerritories);
-    setPlayerArmies(updatedArmies);
-    if (isLastPlayer) {
-      setGamePhase(PHASES.SETUP_EXPANSION);
-    }
-    setCurrentPlayer(nextPlayer);
-    setTurnStartTime(Date.now());
-    
-    // Sync to Firestore with ALL the new state values at once
-    if (isMultiplayer && gameId) {
-      setTimeout(() => {
-        syncToFirestore({
-          territories: newTerritories,
-          playerArmies: updatedArmies,
-          gamePhase: nextPhase,
-          currentPlayer: nextPlayer,
-          turnStartTime: Date.now()
-        });
-      }, 50);
-    } else {
-      // Single player - use startTurn for turn management
-      if (isLastPlayer) {
-        startTurn(playerIds[0]); 
-      } else {
-        startTurn(getNextPlayer(player));
-      }
-    }
-  };
-
-  const handleSetupExpansion = (tId, player) => {
-    // Enforce strict turn order for expansion placement
-    if (player !== currentPlayer) return;
-
-    if (playerArmies[player] <= 0) {
-        checkSetupPhaseEnd();
-        return;
-    }
-    
-    const target = territories.find(t => t.id === tId);
-    if (!target) return;
-    // Allow placing reserves on any neutral territory or any territory already owned by this player
-    if (target.owner !== 0 && target.owner !== player) return;
-
-    const newTerritories = territories.map(t => {
-        if (t.id === tId) {
-            return { ...t, owner: player, units: t.units + 1 };
-        }
-        return t;
-    });
-
-    const updatedArmies = { ...playerArmies, [player]: playerArmies[player] - 1 };
-    const allArmiesSpent = playerIds.every(id => 
-        (id === player ? updatedArmies[id] : playerArmies[id]) <= 0
-    );
-
-    let nextPhase = gamePhase;
-    let nextPlayer = currentPlayer;
-    let nextTurnSubPhase = turnSubPhase;
-    
-    // Set sync flag BEFORE updating ANY state to prevent subscription from overwriting
-    if (isMultiplayer && gameId) {
-      isSyncingRef.current = true;
-    }
-    
-    if (allArmiesSpent) {
-        nextPhase = PHASES.GAME_LOOP;
-        nextPlayer = playerIds[0];
-        nextTurnSubPhase = SUB_PHASES.REINFORCE;
-        setGamePhase(PHASES.GAME_LOOP);
-        setTurnSubPhase(SUB_PHASES.REINFORCE);
-        setCurrentPlayer(nextPlayer);
-    } else {
-        let next = getNextPlayer(player);
-        let loops = 0;
-        while (updatedArmies[next] <= 0 && loops < playerIds.length) {
-            next = getNextPlayer(next);
-            loops++;
-        }
-        nextPlayer = next;
-        setCurrentPlayer(nextPlayer);
-    }
-    
-    setTurnStartTime(Date.now());
-
-    // Update state
-    setTerritories(newTerritories);
-    setPlayerArmies(updatedArmies);
-    
-    // Sync to Firestore with ALL the new state values at once
-    if (isMultiplayer && gameId) {
-      setTimeout(() => {
-        syncToFirestore({
-          territories: newTerritories,
-          playerArmies: updatedArmies,
-          gamePhase: nextPhase,
-          currentPlayer: nextPlayer,
-          turnSubPhase: nextTurnSubPhase,
-          turnStartTime: Date.now()
-        });
-      }, 50);
-    } else {
-      // Single player - use startTurn for turn management
-      if (allArmiesSpent) {
-        startTurn(playerIds[0], true); // Force game loop phase for first turn
-      } else {
-        let next = getNextPlayer(player);
-        let loops = 0;
-        while (updatedArmies[next] <= 0 && loops < playerIds.length) {
-            next = getNextPlayer(next);
-            loops++;
-        }
-        startTurn(next);
-      }
-    }
-  };
-
-  const checkSetupPhaseEnd = () => {
-       const allSpent = playerIds.every(id => playerArmies[id] <= 0);
-       if (allSpent) {
-           setGamePhase(PHASES.GAME_LOOP);
-           startTurn(playerIds[0], true); // Force game loop phase for first turn
-       } else {
-           endTurn();
-       }
-  };
-
-  const handleReinforcementClick = (tId, player) => {
-      const target = territories.find(t => t.id === tId);
-      if (target.owner !== player) return;
-      if (reinforcementsAvailable <= 0) return;
-
-      const newTerritories = territories.map(t => t.id === tId ? { ...t, units: t.units + 1 } : t);
-      setTerritories(newTerritories);
-      setReinforcementsAvailable(prev => prev - 1);
-      
-      // Sync to Firestore after state updates
-      if (isMultiplayer && gameId) {
-        setTimeout(() => {
-          if (!isSyncingRef.current) {
-            syncToFirestore();
-          }
-        }, 100);
-      }
-  };
-
-  const handleGameLoopClick = (clickedTid) => {
-    const clickedTerr = territories.find(t => t.id === clickedTid);
-
-    if (turnSubPhase === SUB_PHASES.REINFORCE) {
-        if (clickedTerr.owner === currentPlayer) {
-            handleReinforcementClick(clickedTid, currentPlayer);
-        }
-        return;
-    }
-
-    if (turnSubPhase === SUB_PHASES.ATTACK) {
-        // Block NEW attacks during cooldown, but allow deselection and selection changes
-        if (isCombatCooldown) {
-            // Allow deselection or changing selection, but not new attacks
-            if (selectedTerritoryId === clickedTid) {
-                setSelectedTerritoryId(null);
-                return;
-            }
-            if (clickedTerr.owner === currentPlayer && clickedTerr.units > 1) {
-                setSelectedTerritoryId(clickedTid);
-                return;
-            }
-            return; // Block actual attacks
-        }
-        
-        if (selectedTerritoryId === clickedTid) {
-            setSelectedTerritoryId(null);
-            return;
-        }
-        if (selectedTerritoryId === null) {
-            if (clickedTerr.owner === currentPlayer && clickedTerr.units > 1) {
-                setSelectedTerritoryId(clickedTid);
-            }
-            return;
-        }
-        if (selectedTerritoryId !== null) {
-            const neighbors = adjacencyMap[selectedTerritoryId] || [];
-            if (neighbors.includes(clickedTid) && clickedTerr.owner !== currentPlayer) {
-                handleAttack(selectedTerritoryId, clickedTid, currentPlayer);
-            }
-            if (clickedTerr.owner === currentPlayer && clickedTerr.units > 1) {
-                setSelectedTerritoryId(clickedTid);
-            }
-        }
-        return;
-    }
-
-    if (turnSubPhase === SUB_PHASES.FORTIFY) {
-        if (selectedTerritoryId === clickedTid) {
-            setSelectedTerritoryId(null);
-            return;
-        }
-        if (selectedTerritoryId === null) {
-            if (clickedTerr.owner === currentPlayer && clickedTerr.units > 1) {
-                setSelectedTerritoryId(clickedTid);
-            }
-            return;
-        }
-        if (selectedTerritoryId !== null) {
-            const neighbors = adjacencyMap[selectedTerritoryId] || [];
-            if (neighbors.includes(clickedTid) && clickedTerr.owner === currentPlayer) {
-                handleMove(selectedTerritoryId, clickedTid);
-                endTurn();
-            } else {
-                 if (clickedTerr.owner === currentPlayer && clickedTerr.units > 1) {
-                    setSelectedTerritoryId(clickedTid);
-                 } else {
-                     setSelectedTerritoryId(null);
-                 }
-            }
-        }
-    }
-  };
-
-  const handleAttack = (sourceId, targetId, attacker) => {
-    // Use functional update to get latest state
-    setTerritories(prevTerritories => {
-        const source = prevTerritories.find(t => t.id === sourceId);
-        const target = prevTerritories.find(t => t.id === targetId);
-        
-        if (!source || !target) {
-            console.error("Territory not found!", { sourceId, targetId });
-            return prevTerritories;
-        }
-
-        // Auto-conquer empty territories (no combat needed)
-        if (target.units === 0 || target.owner === 0) {
-             const moveAmount = source.units - 1; 
-             const newTerritories = prevTerritories.map(t => {
-                if (t.id === sourceId) return { ...t, units: 1 };
-                if (t.id === targetId) return { ...t, owner: attacker, units: moveAmount };
-                return t;
-            });
-            setSelectedTerritoryId(null);
-            setCombatLog(prev => [{ msg: `${attacker === humanPlayerId ? 'You' : 'Bot'} claimed territory!`, id: Date.now() + Math.random() }, ...prev].slice(0, 5));
-            setLastCombatResult(null);
-            return newTerritories;
-        }
-
-        // --- DICE ROLL LOGIC ---
-        let attUnits = source.units;
-        let defUnits = target.units;
-
-    // Determine Dice Counts
-    let attDiceCount = 1;
-    if (attUnits >= 4) attDiceCount = 2;
-    if (attUnits >= 10) attDiceCount = 3;
-    // Cap attacker dice by available units (must leave 1 behind)
-    attDiceCount = Math.min(attDiceCount, attUnits - 1);
-
-    let defDiceCount = 1;
-    if (defUnits >= 3) defDiceCount = 2;
-    // Cap defender dice by available units
-    defDiceCount = Math.min(defDiceCount, defUnits);
-
-    // Roll Dice
-    const attDice = Array.from({length: attDiceCount}, () => Math.floor(Math.random() * 6) + 1).sort((a, b) => b - a);
-    const defDice = Array.from({length: defDiceCount}, () => Math.floor(Math.random() * 6) + 1).sort((a, b) => b - a);
-
-    // Resolve Combat (Round)
-    let attLoss = 0;
-    let defLoss = 0;
-    const comparisons = Math.min(attDiceCount, defDiceCount);
-    
-    for (let i = 0; i < comparisons; i++) {
-        if (attDice[i] > defDice[i]) {
-            defLoss++;
-        } else {
-            attLoss++;
-        }
-    }
-
-        // Apply Results
-        let newAttUnits = Math.max(1, attUnits - attLoss); // Attacker must leave at least 1
-        let newDefUnits = Math.max(0, defUnits - defLoss); // Defender can be eliminated
-        let conquest = false;
-
-        let newTerritories = [...prevTerritories];
-        let resultMsg = "";
-
-        if (newDefUnits <= 0) {
-            // CONQUEST - Move all remaining units except 1 (must leave 1 behind)
-            conquest = true;
-            const moveAmount = Math.max(1, newAttUnits - 1); // Ensure at least 1 unit moves
-            
-            console.log(`CONQUEST: Moving ${moveAmount} units from ${sourceId} to ${targetId}. Source will have 1, target will have ${moveAmount}`);
-            console.log(`Before: Source=${source.units}, Target=${target.units} (owner=${target.owner})`);
-            
-            newTerritories = newTerritories.map(t => {
-                if (t.id === sourceId) {
-                    console.log(`Updating source ${sourceId}: units = 1`);
-                    return { ...t, units: 1 };
-                }
-                if (t.id === targetId) {
-                    console.log(`Updating target ${targetId}: owner = ${attacker}, units = ${moveAmount}`);
-                    return { ...t, owner: attacker, units: moveAmount };
-                }
-                return t;
-            });
-            resultMsg = `${attacker === humanPlayerId ? 'You' : 'Bot'} conquered!`;
-            setSelectedTerritoryId(null); 
-        } else {
-            // TACTICAL VICTORY / DEFEAT / STALEMATE
-            newTerritories = newTerritories.map(t => {
-                if (t.id === sourceId) return { ...t, units: newAttUnits };
-                if (t.id === targetId) return { ...t, units: newDefUnits };
-                return t;
-            });
-            resultMsg = `Battle Report: -${attLoss} Att / -${defLoss} Def`;
-            // Keep selection if Attacker can still fight
-            if (newAttUnits <= 1) setSelectedTerritoryId(null);
-        }
-
-        setCombatLog(prev => [{ msg: resultMsg, id: Date.now() + Math.random() }, ...prev].slice(0, 5));
-        
-        // Store Result for Display
-        setLastCombatResult({
-            attackerDice: attDice,
-            defenderDice: defDice,
-            attLoss,
-            defLoss,
-            conquest,
-            attacker,
-            defender: target.owner,
-            sourceId,
-            targetId
-        });
-
-        // Block further attacks while result is showing
-        setIsCombatCooldown(true);
-
-        return newTerritories;
-    });
-    
-    // Sync to Firestore after state updates (use setTimeout to ensure state is updated)
-    if (isMultiplayer && gameId) {
-      setTimeout(() => {
-        if (!isSyncingRef.current) {
-          syncToFirestore();
-        }
-      }, 100);
-    }
-  };
-
-  const clearCombatResult = () => {
-      setLastCombatResult(null);
-      setIsCombatCooldown(false);
-      setSelectedTerritoryId(null); // Clear selection so user can start fresh
-  };
-
-  const reAttack = () => {
-      if (!lastCombatResult || !lastCombatResult.sourceId || !lastCombatResult.targetId) return;
-      
-      // Store values before clearing state
-      const { sourceId, targetId, attacker } = lastCombatResult;
-      
-      // Clear the combat result first
-      setLastCombatResult(null);
-      setIsCombatCooldown(false);
-      
-      // Set selection to source territory so user can see which territory is attacking
-      setSelectedTerritoryId(sourceId);
-      
-      // Re-attack with the same source and target
-      handleAttack(sourceId, targetId, attacker);
-  };
-
-  const handleMove = (sourceId, targetId) => {
-    const source = territories.find(t => t.id === sourceId);
-    const moveAmount = source.units - 1;
-    const newTerritories = territories.map(t => {
-      if (t.id === sourceId) return { ...t, units: 1 };
-      if (t.id === targetId) return { ...t, units: t.units + moveAmount };
-      return t;
-    });
-    setTerritories(newTerritories);
+    const armies = {};
+    playerIds.forEach(id => { armies[id] = startInCombat ? 0 : startingArmiesFor(profiles[id].race); });
+    setPlayerArmies(armies);
+    setCurrentPlayer(humanPlayerId);
+    setGamePhase(phase);
+    setTurnSubPhase(startSubPhase);
+    setReinforcementsAvailable(0);
+    setReinforcementBreakdown(null);
     setSelectedTerritoryId(null);
-    setCombatLog(prev => [{ msg: `Fortified ${moveAmount} units.`, id: Date.now() + Math.random() }, ...prev]);
-    
-    // Sync to Firestore after state updates
-    if (isMultiplayer && gameId) {
-      setTimeout(() => {
-        if (!isSyncingRef.current) {
-          syncToFirestore();
-        }
-      }, 100);
+    setCombatLog([]);
+    setLastCombatResult(null);
+    const now = Date.now();
+    setGameStartTime(now);
+    setTurnStartTime(now);
+    expiredTurnRef.current = null;
+    combatRollRef.current = 0;
+    losingStreakRef.current = null;
+    raceStateRef.current = freshRaceState();
+    commit({
+      territories: nextTerritories,
+      visualHexes: data.visualHexes,
+      adjacencyMap: adjacency,
+      playerProfiles: profiles,
+      playerArmies: armies,
+      currentPlayer: humanPlayerId,
+      gamePhase: phase,
+      turnSubPhase: startSubPhase,
+      reinforcementsAvailable: 0,
+      selectedTerritoryId: null,
+      turnStartTime: now,
+      setupRules: rules,
+      openingPhase: opening,
+      pendingPicks: {},
+      commandScore: {},
+      winnerId: null,
+      pendingAdvance: null
+    });
+    if (!startInCombat && rules.claimMode === 'random') pushLog('Territories dealt at random.');
+  }, [config?.initialMapData, mapSize, config?.mapShape, config?.playerRace, botCount, config?.claimMode, config?.expansion, config?.hiddenOpening, config?.headquarters, config?.commandPosts, config?.supplyDrops, config?.demoRaces, config?.demoStartInCombat, autoplay]);
+
+  const beginSetupTurn = (player) => {
+    const now = Date.now();
+    expiredTurnRef.current = null;
+    setCurrentPlayer(player);
+    setTurnStartTime(now);
+    setSelectedTerritoryId(null);
+    commit({ currentPlayer: player, turnStartTime: now, selectedTerritoryId: null });
+  };
+
+  const endMatch = (winner, message) => {
+    setGamePhase(PHASES.GAME_OVER);
+    setWinnerId(winner ?? null);
+    setSelectedTerritoryId(null);
+    setReinforcementsAvailable(0);
+    setReinforcementBreakdown(null);
+    setPendingAdvance(null);
+    commit({
+      gamePhase: PHASES.GAME_OVER,
+      winnerId: winner ?? null,
+      selectedTerritoryId: null,
+      reinforcementsAvailable: 0,
+      pendingAdvance: null
+    });
+    pushLog(message);
+  };
+
+  const beginGameTurn = (startPlayer) => {
+    const s = latestRef.current;
+    const alive = s.playerIds.filter(pid => s.territories.some(t => t.owner === pid));
+    if (alive.length <= 1) {
+      const winner = alive[0];
+      endMatch(winner, winner == null ? 'Match ended in a draw.' : `${labelFor(winner)} won the match.`);
+      return;
     }
+
+    let player = startPlayer;
+    let guard = 0;
+    while (!s.territories.some(t => t.owner === player) && guard < s.playerIds.length) {
+      player = getNextPlayer(player, s.playerIds);
+      guard++;
+    }
+
+    losingStreakRef.current = null;
+    const { largest, bestSupply, outposts } = getConnectedTerritoryTotals(player, s.territories, s.adjacencyMap);
+    const territoryBonus = Math.floor(bestSupply / 3);
+    const race = s.playerProfiles[player]?.race;
+    const rs = raceStateRef.current;
+    let ancientBonus = 0;
+    let divinityBonus = 0;
+    if (race?.id === 'ancient' && largest >= 6) ancientBonus = 1;
+    if (race?.id === 'celestial' && rs.hasActedBefore[player] && !rs.attackedSinceLastReinforce[player]) divinityBonus = 2;
+    const outpostBonus = race?.id === 'steward' && outposts >= 2 ? 1 : 0;
+    const totalReinforcements = BASE_REINFORCEMENT + territoryBonus + ancientBonus + divinityBonus + outpostBonus;
+    roundRef.current = { battles: 0, conquests: 0 };
+    setRoundStats(roundRef.current);
+    rs.hasActedBefore[player] = true;
+    rs.attackedSinceLastReinforce[player] = false;
+    rs.specterRecovered[player] = false;
+    rs.mycelianConquests[player] = 0;
+    rs.mycelianBonusUsed[player] = false;
+    rs.foresightUsed[player] = false;
+    if (s.setupRules.commandPosts) {
+      const held = s.territories.filter(t => t.isCommandPost && t.owner === player).length;
+      const score = (s.commandScore?.[player] || 0) + held;
+      const nextScore = { ...s.commandScore, [player]: score };
+      setCommandScore(nextScore);
+      commit({ commandScore: nextScore });
+      if (held > 0) {
+        pushLog(`${labelFor(player)} holds ${held} command ${held === 1 ? 'post' : 'posts'}. Score ${score}.`);
+      }
+      if (score >= COMMAND_POST_GOAL) {
+        endMatch(player, `${labelFor(player)} reached ${COMMAND_POST_GOAL} command points.`);
+        return;
+      }
+    }
+    const bonusNote = [
+      ancientBonus ? 'Dominion +1' : null,
+      divinityBonus ? 'Divinity +2' : null,
+      outpostBonus ? 'Outpost Network +1' : null
+    ].filter(Boolean).join(', ');
+    const now = Date.now();
+
+    setGamePhase(PHASES.GAME_LOOP);
+    setReinforcementsAvailable(totalReinforcements);
+    setReinforcementBreakdown({ base: BASE_REINFORCEMENT, territoryBonus, bestSupply, ancientBonus, divinityBonus, outpostBonus });
+    setTurnSubPhase(SUB_PHASES.REINFORCE);
+    setCurrentPlayer(player);
+    setTurnStartTime(now);
+    setSelectedTerritoryId(null);
+    setLastCombatResult(null);
+    commit({
+      gamePhase: PHASES.GAME_LOOP,
+      reinforcementsAvailable: totalReinforcements,
+      turnSubPhase: SUB_PHASES.REINFORCE,
+      currentPlayer: player,
+      turnStartTime: now,
+      selectedTerritoryId: null
+    });
+    pushLog(`${player === s.humanPlayerId ? 'Player' : (s.playerProfiles[player]?.name || `Bot ${player - 1}`)} turn. +${totalReinforcements} Armies${bonusNote ? ` (${bonusNote})` : ''}`);
   };
 
-  const nextPhase = () => {
-      if (turnSubPhase === SUB_PHASES.REINFORCE) {
-          if (reinforcementsAvailable > 0) return;
-          setTurnSubPhase(SUB_PHASES.ATTACK);
-          setTurnStartTime(Date.now());
-      } else if (turnSubPhase === SUB_PHASES.ATTACK) {
-          setTurnSubPhase(SUB_PHASES.FORTIFY);
-          setTurnStartTime(Date.now());
-      } else if (turnSubPhase === SUB_PHASES.FORTIFY) {
-          endTurn();
-          return; // endTurn will sync
-      }
-      
-      // Sync to Firestore after state updates
-      if (isMultiplayer && gameId) {
-        setTimeout(() => {
-          if (!isSyncingRef.current) {
-            syncToFirestore({
-                turnStartTime: Date.now(),
-                turnSubPhase: turnSubPhase === SUB_PHASES.REINFORCE ? SUB_PHASES.ATTACK : SUB_PHASES.FORTIFY
-            });
-          }
-        }, 100);
-      }
-  };
-
-  // Helper to check if re-attack is possible
-  const canReAttack = () => {
-    if (!lastCombatResult || !lastCombatResult.sourceId || !lastCombatResult.targetId) return false;
-    
-    const source = territories.find(t => t.id === lastCombatResult.sourceId);
-    const target = territories.find(t => t.id === lastCombatResult.targetId);
-    
-    if (!source || !target) return false;
-    
-    // Check if source has enough units to attack (need at least 2 - 1 to leave behind)
-    if (source.units <= 1) return false;
-    
-    // Check if target is still an enemy (not conquered)
-    if (target.owner === lastCombatResult.attacker) return false;
-    
-    // Check if territories are still adjacent
-    const neighbors = adjacencyMap[lastCombatResult.sourceId] || [];
-    if (!neighbors.includes(lastCombatResult.targetId)) return false;
-    
+  const callSupplyDrop = (player) => {
+    const s = latestRef.current;
+    const supply = supplyRef.current;
+    if (!config?.supplyDrops || pausedAt.current !== null || s.gamePhase !== PHASES.GAME_LOOP
+      || s.pendingAdvance || s.currentPlayer !== player || supply.round < (supply.hqReady[player] || 1)
+      || !s.territories.some(t => t.owner === player && t.isHeadquarters)) return false;
+    const drop = createDrop(supply, s.territories, s.adjacencyMap, player);
+    if (!drop) return false;
+    updateSupply({
+      ...supply,
+      drops: [...supply.drops, drop],
+      hqReady: { ...supply.hqReady, [player]: supply.round + HQ_DROP_COOLDOWN }
+    });
+    pushLog(labelFor(player) + ' called in an HQ airdrop. It pays out at the end of round ' + drop.dueRound + '.');
     return true;
   };
 
-  const handleTimeout = useCallback(() => {
-    // Only the current player handles their own timeout to avoid race conditions
-    // In multiplayer, ensure we match
-    if (isMultiplayer && currentPlayer !== humanPlayerId) return;
-    
-    // In single player, bots should be handled by AI logic, but if they get stuck, this can force it.
-    // However, existing AI logic uses setTimeout which might race.
-    // Let's assume this is mainly for the HUMAN player to be forced forward.
-    if (currentPlayer !== humanPlayerId) return;
+  const addFieldDrop = (supply, territories, adjacency) => {
+    const drop = createDrop(supply, territories, adjacency);
+    if (!drop) return supply;
+    pushLog('A field supply drop has landed. Hold its territory through the end of this round.');
+    return { ...supply, drops: [...supply.drops, drop] };
+  };
 
-    console.log("Turn Timeout! Phase:", gamePhase, turnSubPhase);
-
-    if (gamePhase === PHASES.SETUP_SELECTION) {
-        // Randomly select a neutral territory
-        const neutral = territories.filter(t => t.owner === 0);
-        if (neutral.length > 0) {
-            const random = neutral[Math.floor(Math.random() * neutral.length)];
-            handleSetupSelection(random.id, currentPlayer);
-        } else {
-             setGamePhase(PHASES.SETUP_EXPANSION);
-        }
-    } else if (gamePhase === PHASES.SETUP_EXPANSION) {
-        // Place reserve randomly on owned territory
-        const myTerrs = territories.filter(t => t.owner === currentPlayer);
-        if (myTerrs.length > 0) {
-            const random = myTerrs[Math.floor(Math.random() * myTerrs.length)];
-            handleSetupExpansion(random.id, currentPlayer);
-        } else {
-            checkSetupPhaseEnd();
-        }
-    } else if (gamePhase === PHASES.GAME_LOOP) {
-        if (turnSubPhase === SUB_PHASES.REINFORCE) {
-            // Dump reinforcements
-            if (reinforcementsAvailable > 0) {
-                const myTerrs = territories.filter(t => t.owner === currentPlayer);
-                if (myTerrs.length > 0) {
-                    const random = myTerrs[Math.floor(Math.random() * myTerrs.length)];
-                    const newTerritories = territories.map(t => 
-                        t.id === random.id ? { ...t, units: t.units + reinforcementsAvailable } : t
-                    );
-                    setTerritories(newTerritories);
-                    setReinforcementsAvailable(0);
-                    setTurnSubPhase(SUB_PHASES.ATTACK);
-                    setTurnStartTime(Date.now());
-                    
-                    if (isMultiplayer && gameId) {
-                        setTimeout(() => syncToFirestore({
-                            territories: newTerritories,
-                            reinforcementsAvailable: 0,
-                            turnSubPhase: SUB_PHASES.ATTACK,
-                            turnStartTime: Date.now()
-                        }), 0);
-                    }
-                }
-            } else {
-                 setTurnSubPhase(SUB_PHASES.ATTACK);
-                 setTurnStartTime(Date.now());
-                 if(isMultiplayer && gameId) setTimeout(() => syncToFirestore({turnSubPhase: SUB_PHASES.ATTACK, turnStartTime: Date.now()}), 0);
-            }
-        } else if (turnSubPhase === SUB_PHASES.ATTACK) {
-            // End attack phase -> Go to Fortify
-            setTurnSubPhase(SUB_PHASES.FORTIFY); 
-            setTurnStartTime(Date.now());
-             if(isMultiplayer && gameId) setTimeout(() => syncToFirestore({turnSubPhase: SUB_PHASES.FORTIFY, turnStartTime: Date.now()}), 0);
-        } else if (turnSubPhase === SUB_PHASES.FORTIFY) {
-            endTurn();
-        }
+  const advanceGameTurn = (player) => {
+    const s = latestRef.current;
+    const order = s.playerIds;
+    const currentIndex = order.indexOf(player);
+    const remaining = order.slice(currentIndex + 1).some(id => s.territories.some(t => t.owner === id));
+    if (config?.supplyDrops && !remaining) {
+      const supply = supplyRef.current;
+      const resolved = resolveSupplyDrops(supply, s.territories);
+      if (resolved.territories !== s.territories) {
+        setTerritories(resolved.territories);
+        commit({ territories: resolved.territories });
+      }
+      for (const reward of resolved.deliveries) {
+        pushLog(labelFor(reward.owner) + ' secured +' + reward.armies + ' armies at ' + reward.name + '.');
+      }
+      const next = { ...supply, round: supply.round + 1, drops: resolved.drops };
+      updateSupply((next.round - 1) % 3 === 0
+        ? addFieldDrop(next, resolved.territories, s.adjacencyMap)
+        : next);
     }
-  }, [gamePhase, turnSubPhase, currentPlayer, territories, reinforcementsAvailable, isMultiplayer, humanPlayerId, gameId, playerArmies]);
+    beginGameTurn(getNextPlayer(player, order));
+  };
 
-  // TIMER LOOP
-  useEffect(() => {
-    const timer = setInterval(() => {
-        const now = Date.now();
-        setElapsedTime(Math.floor((now - gameStartTime) / 1000));
-        
-        const duration = getTurnDuration(gamePhase, turnSubPhase);
-        const elapsedTurn = (now - turnStartTime) / 1000;
-        const remaining = Math.max(0, duration - elapsedTurn);
-        
-        setTimeLeft(Math.floor(remaining));
-        
-        if (remaining <= 0) {
-            handleTimeout();
+  const beginSpoils = (spoils) => {
+    const s = latestRef.current;
+    const now = Date.now();
+    setReinforcementsAvailable(spoils.amount);
+    setReinforcementBreakdown({ kind: 'spoils', ...spoils });
+    setTurnSubPhase(SUB_PHASES.SPOILS);
+    setTurnStartTime(now);
+    setSelectedTerritoryId(null);
+    setLastCombatResult(null);
+    commit({
+      reinforcementsAvailable: spoils.amount,
+      turnSubPhase: SUB_PHASES.SPOILS,
+      turnStartTime: now,
+      selectedTerritoryId: null
+    });
+    const reason = spoils.consolation
+      ? 'failed attack, rebuild'
+      : `${spoils.captures} from captures`;
+    pushLog(`${labelFor(s.currentPlayer)} earned ${spoils.amount} ${spoils.amount === 1 ? 'army' : 'armies'} (${reason}).`);
+  };
+
+  const finishFortify = () => {
+    const s = latestRef.current;
+    const spoils = roundSpoils(roundRef.current);
+    roundRef.current = { battles: 0, conquests: 0 };
+    setRoundStats(roundRef.current);
+    if (spoils.amount > 0 && s.territories.some(t => t.owner === s.currentPlayer)) {
+      beginSpoils(spoils);
+      return;
+    }
+    advanceGameTurn(s.currentPlayer);
+  };
+
+  const endTurn = () => {
+    const s = latestRef.current;
+    if (s.gamePhase === PHASES.GAME_LOOP && s.turnSubPhase === SUB_PHASES.FORTIFY) finishFortify();
+  };
+
+  const beginDistributionTurn = (startPlayer) => {
+    const s = latestRef.current;
+    let next = startPlayer;
+    let loops = 0;
+    while (loops < s.playerIds.length) {
+      const reserves = s.playerArmies[next] || 0;
+      const ownsLand = s.territories.some(t => t.owner === next);
+      if (reserves > 0 && ownsLand) {
+        beginSetupTurn(next);
+        return;
+      }
+      next = getNextPlayer(next, s.playerIds);
+      loops++;
+    }
+    setGamePhase(PHASES.GAME_LOOP);
+    commit({ gamePhase: PHASES.GAME_LOOP });
+    if (config?.supplyDrops) updateSupply(addFieldDrop(supplyRef.current, s.territories, s.adjacencyMap));
+    beginGameTurn(s.playerIds[0]);
+  };
+
+  const endSelection = (startPlayer, nextTerritories) => {
+    const s = latestRef.current;
+    const chooseHQ = s.setupRules.headquarters && nextTerritories.some(t => t.owner === s.humanPlayerId);
+    const gamePhase = chooseHQ ? PHASES.SETUP_HQ : PHASES.SETUP_DISTRIBUTION;
+    setOpeningPhase('done');
+    setGamePhase(gamePhase);
+    commit({
+      territories: nextTerritories,
+      openingPhase: 'done',
+      gamePhase
+    });
+    pushLog('All territories claimed.');
+    if (chooseHQ) beginSetupTurn(s.humanPlayerId);
+    else beginDistributionTurn(startPlayer);
+  };
+
+  const confirmHeadquarters = (useFallback = false) => {
+    const s = latestRef.current;
+    if (pausedAt.current !== null || s.gamePhase !== PHASES.SETUP_HQ || !s.territories.length) return;
+    const selected = s.territories.find(t => t.id === s.selectedTerritoryId && t.owner === s.humanPlayerId);
+    if (!selected && !useFallback) return;
+
+    const headquartersIds = new Set(s.playerIds.map(player => (
+      player === s.humanPlayerId && selected
+        ? selected.id
+        : chooseHeadquarters(s.territories, s.adjacencyMap, player)
+    )));
+    const nextTerritories = s.territories.map(t => ({ ...t, isHeadquarters: headquartersIds.has(t.id) }));
+    setTerritories(nextTerritories);
+    setGamePhase(PHASES.SETUP_DISTRIBUTION);
+    commit({ territories: nextTerritories, gamePhase: PHASES.SETUP_DISTRIBUTION });
+    pushLog('Headquarters revealed. Deploy your reserves.');
+    beginDistributionTurn(s.humanPlayerId);
+  };
+
+  const advanceOpenSelection = (fromPlayer, nextTerritories) => {
+    const s = latestRef.current;
+    let next = getNextPlayer(fromPlayer, s.playerIds);
+    for (let i = 0; i < s.playerIds.length; i++) {
+      if (canClaimTerritory({ ...s, territories: nextTerritories, openingPhase: 'open' }, next)) {
+        beginSetupTurn(next);
+        return;
+      }
+      next = getNextPlayer(next, s.playerIds);
+    }
+    endSelection(s.playerIds[0], nextTerritories);
+  };
+
+  const finishHiddenRound = (picks) => {
+    const s = latestRef.current;
+    const resolved = resolveOpeningPicks(picks, s.territories, s.adjacencyMap);
+    setTerritories(resolved.territories);
+    setPendingPicks({});
+    setOpeningPhase('open');
+    commit({
+      territories: resolved.territories,
+      pendingPicks: {},
+      openingPhase: 'open'
+    });
+    pushLog(resolved.contested.length > 0
+      ? 'First claims revealed. Overlapping choices shifted to available land.'
+      : 'First claims revealed.');
+    if (!resolved.territories.some(isSetupClaimable)) {
+      endSelection(getNextPlayer(s.currentPlayer, s.playerIds), resolved.territories);
+      return;
+    }
+    advanceOpenSelection(s.currentPlayer, resolved.territories);
+  };
+
+  const handleSetupSelection = (tId, player) => {
+    const s = latestRef.current;
+    if (s.gamePhase !== PHASES.SETUP_SELECTION) return;
+    if (player !== s.currentPlayer) return;
+
+    const target = s.territories.find(t => t.id === tId);
+    if (!isSetupClaimable(target)) return;
+
+    if (s.openingPhase === 'hidden') {
+      if (s.pendingPicks[player] != null) return;
+      const picks = { ...s.pendingPicks, [player]: tId };
+      setPendingPicks(picks);
+      commit({ pendingPicks: picks });
+      const allChosen = s.playerIds.every(pid => picks[pid] != null);
+      if (allChosen) finishHiddenRound(picks);
+      else beginSetupTurn(getNextPlayer(player, s.playerIds));
+      return;
+    }
+
+    if (!getClaimOptions(s, player).ids.includes(tId)) {
+      if (player === s.humanPlayerId) pushLog('Claim a territory next to your land first.');
+      return;
+    }
+
+    const nextTerritories = s.territories.map(t => (
+      t.id === tId ? { ...t, owner: player, units: 1 } : t
+    ));
+    setTerritories(nextTerritories);
+    commit({ territories: nextTerritories });
+
+    if (!nextTerritories.some(isSetupClaimable)) {
+      endSelection(getNextPlayer(player, s.playerIds), nextTerritories);
+      return;
+    }
+    advanceOpenSelection(player, nextTerritories);
+  };
+
+  const handleDistribution = (tId, player) => {
+    const s = latestRef.current;
+    if (s.gamePhase !== PHASES.SETUP_DISTRIBUTION) return;
+    if (player !== s.currentPlayer) return;
+    if ((s.playerArmies[player] || 0) <= 0) return;
+
+    const target = s.territories.find(t => t.id === tId);
+    if (!target || target.owner !== player) return;
+
+    const nextTerritories = s.territories.map(t => (
+      t.id === tId ? { ...t, units: t.units + 1 } : t
+    ));
+    const nextArmies = { ...s.playerArmies, [player]: s.playerArmies[player] - 1 };
+
+    setTerritories(nextTerritories);
+    setPlayerArmies(nextArmies);
+    commit({ territories: nextTerritories, playerArmies: nextArmies });
+    beginDistributionTurn(getNextPlayer(player, s.playerIds));
+  };
+
+  const placeReinforcement = (tId, player) => {
+    const s = latestRef.current;
+    if (s.gamePhase !== PHASES.GAME_LOOP) return;
+    if (s.turnSubPhase !== SUB_PHASES.REINFORCE && s.turnSubPhase !== SUB_PHASES.SPOILS) return;
+    if (player !== s.currentPlayer) return;
+    if (s.reinforcementsAvailable <= 0) return;
+
+    const target = s.territories.find(t => t.id === tId);
+    if (!target || target.owner !== player) return;
+
+    const nextTerritories = s.territories.map(t => (
+      t.id === tId ? { ...t, units: t.units + 1 } : t
+    ));
+    const nextReinforcements = s.reinforcementsAvailable - 1;
+    setTerritories(nextTerritories);
+    setReinforcementsAvailable(nextReinforcements);
+    commit({ territories: nextTerritories, reinforcementsAvailable: nextReinforcements });
+
+    if (nextReinforcements === 0) {
+      if (s.turnSubPhase === SUB_PHASES.SPOILS) {
+        advanceGameTurn(player);
+        return;
+      }
+      const now = Date.now();
+      setTurnSubPhase(SUB_PHASES.ATTACK);
+      setTurnStartTime(now);
+      setSelectedTerritoryId(null);
+      commit({ turnSubPhase: SUB_PHASES.ATTACK, turnStartTime: now, selectedTerritoryId: null });
+    }
+  };
+
+  const settleCapture = ({
+    attacker, sourceId, targetId, survivors, mycelianBonus = 0, beachhead = false,
+    recoverId = null, message, combatResult = null
+  }) => {
+    const s = latestRef.current;
+    const limits = advanceLimits(survivors);
+    const source = s.territories.find(territory => territory.id === sourceId);
+    const automated = autoplay || s.playerProfiles[attacker]?.isBot;
+    const advance = automated
+      ? chooseAdvance(survivors, {
+        sourceExposed: isExposed(sourceId, attacker, s.territories, s.adjacencyMap, targetId),
+        sourcePost: !!source?.isCommandPost,
+        targetExposed: isExposed(targetId, attacker, s.territories, s.adjacencyMap, sourceId)
+      })
+      : limits.maxAdvance;
+    const pending = {
+      origin: s.territories,
+      attacker,
+      sourceId,
+      targetId,
+      survivors,
+      advance,
+      maxAdvance: limits.maxAdvance,
+      mycelianBonus,
+      beachhead,
+      recoverId
+    };
+    const nextTerritories = territoriesAfterAdvance(s.territories, pending, advance);
+    const now = Date.now();
+    const enemiesRemain = nextTerritories.some(territory => territory.owner > 0 && territory.owner !== attacker);
+    const ask = !automated && limits.hasChoice && enemiesRemain;
+    expiredTurnRef.current = null;
+    setTerritories(nextTerritories);
+    setSelectedTerritoryId(null);
+    setTurnStartTime(now);
+    setPendingAdvance(ask ? pending : null);
+    setLastCombatResult(combatResult);
+    commit({
+      territories: nextTerritories,
+      selectedTerritoryId: null,
+      turnStartTime: now,
+      pendingAdvance: ask ? pending : null
+    });
+    pushLog(message);
+    if (!enemiesRemain) endMatch(attacker, `${labelFor(attacker)} won the match.`);
+  };
+
+  const handleAttack = (sourceId, targetId, attacker) => {
+    const s = latestRef.current;
+    if (s.pendingAdvance) return;
+    if (s.gamePhase !== PHASES.GAME_LOOP || s.turnSubPhase !== SUB_PHASES.ATTACK) return;
+    if (attacker !== s.currentPlayer) return;
+    const source = s.territories.find(t => t.id === sourceId);
+    const target = s.territories.find(t => t.id === targetId);
+    if (!source || !target) return;
+    if (source.owner !== attacker || source.units <= 1) return;
+    if (target.owner === attacker || !s.adjacencyMap[sourceId]?.includes(targetId)) return;
+
+    raceStateRef.current.attackedSinceLastReinforce[attacker] = true;
+    const attackerRace = raceIdOf(s.playerProfiles, attacker);
+    const defenderRace = raceIdOf(s.playerProfiles, target.owner);
+
+    if (target.units === 0 || target.owner === 0) {
+      losingStreakRef.current = null;
+      settleCapture({
+        attacker,
+        sourceId,
+        targetId,
+        survivors: source.units,
+        message: `${labelFor(attacker)} claimed ${target.name || 'a territory'}.`
+      });
+      return;
+    }
+
+    roundRef.current = {
+      battles: roundRef.current.battles + 1,
+      conquests: roundRef.current.conquests
+    };
+    setRoundStats(roundRef.current);
+
+    const previous = losingStreakRef.current;
+    const sameAttack = previous?.sourceId === sourceId && previous?.targetId === targetId;
+    const rs = raceStateRef.current;
+    const dice = resolveCombatRoll({
+      source, target, attackerRace, defenderRace, losingStreak: sameAttack ? previous.count : 0,
+      foresightAvailable: !rs.foresightUsed[attacker]
+    });
+    const { attLoss, defLoss, armorSaved, overwhelmSaved } = dice;
+    if (dice.foresight) rs.foresightUsed[attacker] = true;
+    losingStreakRef.current = { sourceId, targetId, count: dice.nextLosingStreak };
+
+    const newAttUnits = Math.max(1, source.units - attLoss);
+    const newDefUnits = Math.max(0, target.units - defLoss);
+    let mycelianBonus = 0;
+    let beachhead = false;
+    const defender = target.owner;
+
+    if (newDefUnits <= 0) {
+      roundRef.current = {
+        battles: roundRef.current.battles,
+        conquests: roundRef.current.conquests + 1
+      };
+      setRoundStats(roundRef.current);
+      if (attackerRace === 'mycelian') mycelianBonus = recordMycelianConquest(rs, attacker, target.terrain);
+      let recoverId = null;
+      if (defenderRace === 'specter' && !rs.specterRecovered[defender] && Math.random() < 0.25) {
+        const options = (s.adjacencyMap[targetId] || [])
+          .map(id => s.territories.find(t => t.id === id))
+          .filter(t => t && t.owner === defender);
+        if (options.length > 0) {
+          recoverId = options[Math.floor(Math.random() * options.length)].id;
+          rs.specterRecovered[defender] = true;
         }
-    }, 1000);
-    
+      }
+      beachhead = attackerRace === 'vanguard' && newAttUnits >= 2 && !rs.beachheadUsed[attacker];
+      if (beachhead) rs.beachheadUsed[attacker] = true;
+      const notes = [
+        mycelianBonus ? 'Proliferation +1' : null,
+        recoverId != null ? 'Specter saved 1' : null,
+        beachhead ? 'Beachhead garrison' : null
+      ].filter(Boolean);
+      const captured = target.isHeadquarters
+        ? (!autoplay && defender === s.humanPlayerId ? 'your HQ' : `${labelFor(defender)}’ HQ`)
+        : (target.name || 'a territory');
+      if (target.isHeadquarters) setLostHeadquarters(previous => ({ ...previous, [defender]: true }));
+      settleCapture({
+        attacker,
+        sourceId,
+        targetId,
+        survivors: newAttUnits,
+        mycelianBonus,
+        beachhead,
+        recoverId,
+        message: `${labelFor(attacker)} captured ${captured}.${notes.length ? ` (${notes.join(', ')})` : ''}`,
+        combatResult: {
+          rollId: ++combatRollRef.current,
+          ...dice,
+          conquest: true,
+          headquarters: target.isHeadquarters,
+          headquartersBonus: target.isHeadquarters && target.units === 2 && !TERRAIN[target.terrain]?.defenseThreshold,
+          mountainBonus: target.terrain === 'hills' && target.units === 2,
+          mycelianBonus,
+          beachhead,
+          forestBonus: attackerRace === 'mycelian' && target.terrain === 'forest',
+          attacker,
+          defender,
+          sourceId,
+          targetId
+        }
+      });
+      return;
+    }
+
+    const nextTerritories = s.territories.map(t => {
+      if (t.id === sourceId) return { ...t, units: newAttUnits };
+      if (t.id === targetId) return { ...t, units: newDefUnits };
+      return t;
+    });
+    const notes = [
+      dice.comebackTriggered ? 'Comeback won a comparison' : null,
+      armorSaved ? 'Armor held' : null,
+      overwhelmSaved ? 'Overwhelm' : null
+    ].filter(Boolean);
+    const resultMsg = `Battle Report: -${attLoss} Att / -${defLoss} Def${notes.length ? ` (${notes.join(', ')})` : ''}`;
+    if (newAttUnits <= 1) {
+      setSelectedTerritoryId(null);
+      commit({ selectedTerritoryId: null });
+    }
+
+    setTerritories(nextTerritories);
+    const foughtAt = Date.now();
+    expiredTurnRef.current = null;
+    setTurnStartTime(foughtAt);
+    commit({ territories: nextTerritories, turnStartTime: foughtAt });
+    pushLog(resultMsg);
+    setLastCombatResult({
+      rollId: ++combatRollRef.current,
+      ...dice,
+      conquest: false,
+      headquarters: target.isHeadquarters,
+      headquartersBonus: target.isHeadquarters && target.units === 2 && !TERRAIN[target.terrain]?.defenseThreshold,
+      mountainBonus: target.terrain === 'hills' && target.units === 2,
+      mycelianBonus,
+      beachhead,
+      forestBonus: false,
+      attacker,
+      defender,
+      sourceId,
+      targetId
+    });
+  };
+
+  const handleMove = (sourceId, targetId) => {
+    const s = latestRef.current;
+    const source = s.territories.find(t => t.id === sourceId);
+    const target = s.territories.find(t => t.id === targetId);
+    if (!source || !target || source.units <= 1) return;
+    if (source.owner !== s.currentPlayer || target.owner !== s.currentPlayer) return;
+    const raceId = raceIdOf(s.playerProfiles, s.currentPlayer);
+    const allowed = fortifyTargets(source, raceId, s.territories, s.adjacencyMap);
+    if (!allowed.includes(targetId)) return;
+
+    const moveCap = raceId === 'nomad' ? 4 : source.units - 1;
+    const moveAmount = Math.min(moveCap, source.units - 1);
+    const militia = raceId === 'warden' && s.adjacencyMap[targetId]?.some(id =>
+      s.territories.some(t => t.id === id && t.owner > 0 && t.owner !== s.currentPlayer)
+    ) ? 1 : 0;
+    const nextTerritories = s.territories.map(t => {
+      if (t.id === sourceId) return { ...t, units: 1 };
+      if (t.id === targetId) return { ...t, units: t.units + moveAmount + militia };
+      return t;
+    });
+    setTerritories(nextTerritories);
+    setSelectedTerritoryId(null);
+    commit({ territories: nextTerritories, selectedTerritoryId: null });
+    pushLog(`Fortified ${moveAmount} units.${militia ? ' Militia Posts added one army.' : ''}`);
+  };
+
+  const setAdvance = (advance) => {
+    const s = latestRef.current;
+    const pending = s.pendingAdvance;
+    if (!pending) return;
+    const nextAdvance = Math.min(pending.maxAdvance, Math.max(1, advance));
+    const nextTerritories = territoriesAfterAdvance(pending.origin, pending, nextAdvance);
+    const nextPending = { ...pending, advance: nextAdvance };
+    setTerritories(nextTerritories);
+    setPendingAdvance(nextPending);
+    commit({ territories: nextTerritories, pendingAdvance: nextPending });
+  };
+
+  const confirmAdvance = () => {
+    const s = latestRef.current;
+    const pending = s.pendingAdvance;
+    if (!pending) return;
+    const limits = advanceLimits(pending.survivors);
+    const movedArmies = limits.hasChoice ? pending.advance : 1;
+    const garrison = (limits.hasChoice ? pending.survivors - movedArmies : 1) + (pending.beachhead ? 1 : 0);
+    const moved = movedArmies + (pending.mycelianBonus || 0);
+    const now = Date.now();
+    expiredTurnRef.current = null;
+    setPendingAdvance(null);
+    setTurnStartTime(now);
+    commit({ pendingAdvance: null, turnStartTime: now });
+    pushLog(`${labelFor(pending.attacker)} advanced ${moved} and left ${garrison} behind.`);
+  };
+
+  const handleGameLoopClick = (clickedTid) => {
+    const s = latestRef.current;
+    if (s.pendingAdvance) return;
+    const clickedTerr = s.territories.find(t => t.id === clickedTid);
+    if (!clickedTerr) return;
+
+    if (s.turnSubPhase === SUB_PHASES.REINFORCE || s.turnSubPhase === SUB_PHASES.SPOILS) {
+      if (clickedTerr.owner === s.currentPlayer) placeReinforcement(clickedTid, s.currentPlayer);
+      return;
+    }
+
+    if (s.turnSubPhase === SUB_PHASES.ATTACK) {
+      if (s.selectedTerritoryId === clickedTid) {
+        setSelectedTerritoryId(null);
+        commit({ selectedTerritoryId: null });
+        return;
+      }
+      if (s.selectedTerritoryId === null) {
+        if (clickedTerr.owner === s.currentPlayer && clickedTerr.units > 1) {
+          setSelectedTerritoryId(clickedTid);
+          commit({ selectedTerritoryId: clickedTid });
+        }
+        return;
+      }
+
+      const neighbors = s.adjacencyMap[s.selectedTerritoryId] || [];
+      if (neighbors.includes(clickedTid) && clickedTerr.owner !== s.currentPlayer) {
+        handleAttack(s.selectedTerritoryId, clickedTid, s.currentPlayer);
+        return;
+      }
+      if (clickedTerr.owner === s.currentPlayer && clickedTerr.units > 1) {
+        setSelectedTerritoryId(clickedTid);
+        commit({ selectedTerritoryId: clickedTid });
+      }
+      return;
+    }
+
+    if (s.turnSubPhase === SUB_PHASES.FORTIFY) {
+      if (s.selectedTerritoryId === clickedTid) {
+        setSelectedTerritoryId(null);
+        commit({ selectedTerritoryId: null });
+        return;
+      }
+      if (s.selectedTerritoryId === null) {
+        if (clickedTerr.owner === s.currentPlayer && clickedTerr.units > 1) {
+          setSelectedTerritoryId(clickedTid);
+          commit({ selectedTerritoryId: clickedTid });
+        }
+        return;
+      }
+      const raceId = raceIdOf(s.playerProfiles, s.currentPlayer);
+      const source = s.territories.find(t => t.id === s.selectedTerritoryId);
+      const reachable = source ? fortifyTargets(source, raceId, s.territories, s.adjacencyMap) : [];
+      if (reachable.includes(clickedTid) && clickedTerr.owner === s.currentPlayer) {
+        handleMove(s.selectedTerritoryId, clickedTid);
+        endTurn();
+      } else if (clickedTerr.owner === s.currentPlayer && clickedTerr.units > 1) {
+        setSelectedTerritoryId(clickedTid);
+        commit({ selectedTerritoryId: clickedTid });
+      } else {
+        setSelectedTerritoryId(null);
+        commit({ selectedTerritoryId: null });
+      }
+    }
+  };
+
+  const handleTerritoryClick = (tId) => {
+    const s = latestRef.current;
+    if (pausedAt.current !== null) return;
+    if (s.currentPlayer !== s.humanPlayerId) return;
+    if (s.gamePhase === PHASES.GAME_OVER) return;
+
+    if (s.gamePhase === PHASES.SETUP_SELECTION) handleSetupSelection(tId, s.humanPlayerId);
+    else if (s.gamePhase === PHASES.SETUP_HQ && s.territories.some(t => t.id === tId && t.owner === s.humanPlayerId)) {
+      setSelectedTerritoryId(tId);
+      commit({ selectedTerritoryId: tId });
+    }
+    else if (s.gamePhase === PHASES.SETUP_DISTRIBUTION) handleDistribution(tId, s.humanPlayerId);
+    else if (s.gamePhase === PHASES.GAME_LOOP) handleGameLoopClick(tId);
+  };
+
+  const goToFortify = () => {
+    const now = Date.now();
+    setTurnSubPhase(SUB_PHASES.FORTIFY);
+    setTurnStartTime(now);
+    setSelectedTerritoryId(null);
+    setLastCombatResult(null);
+    commit({
+      turnSubPhase: SUB_PHASES.FORTIFY,
+      turnStartTime: now,
+      selectedTerritoryId: null
+    });
+  };
+
+  const nextPhase = () => {
+    const s = latestRef.current;
+    if (pausedAt.current !== null) return;
+    if (s.currentPlayer !== s.humanPlayerId) return;
+    if (s.gamePhase !== PHASES.GAME_LOOP) return;
+    if (s.pendingAdvance || playerMustPlace(s)) return;
+
+    if (s.turnSubPhase === SUB_PHASES.REINFORCE || s.turnSubPhase === SUB_PHASES.SPOILS) return;
+    if (s.turnSubPhase === SUB_PHASES.ATTACK) goToFortify();
+    else if (s.turnSubPhase === SUB_PHASES.FORTIFY) endTurn();
+  };
+
+  const handleTimeout = () => {
+    const s = latestRef.current;
+    if (s.gamePhase === PHASES.SETUP_HQ) {
+      confirmHeadquarters(true);
+      return;
+    }
+    if (s.gamePhase === PHASES.GAME_OVER || s.pendingAdvance) return;
+    if (playerMustPlace(s)) return;
+    if (s.gamePhase === PHASES.GAME_LOOP && s.turnSubPhase === SUB_PHASES.ATTACK) {
+      if (playerHasAttack(s, s.currentPlayer)) {
+        const now = Date.now();
+        expiredTurnRef.current = null;
+        setTurnStartTime(now);
+        commit({ turnStartTime: now });
+        return;
+      }
+      goToFortify();
+    }
+    else if (s.gamePhase === PHASES.GAME_LOOP && s.turnSubPhase === SUB_PHASES.FORTIFY) endTurn();
+  };
+
+  const runAI = (botId) => {
+    const s = latestRef.current;
+    if (s.currentPlayer !== botId) return;
+    if (s.playerProfiles[botId] && s.playerProfiles[botId].isBot === false) return;
+
+    if (s.gamePhase === PHASES.SETUP_HQ) {
+      confirmHeadquarters(true);
+      return;
+    }
+
+    if (s.gamePhase === PHASES.SETUP_SELECTION) {
+      const { ids } = getClaimOptions(s, botId);
+      if (ids.length === 0) {
+        advanceOpenSelection(botId, s.territories);
+        return;
+      }
+      handleSetupSelection(ids[Math.floor(Math.random() * ids.length)], botId);
+      return;
+    }
+
+    if (s.gamePhase === PHASES.SETUP_DISTRIBUTION) {
+      if ((s.playerArmies[botId] || 0) <= 0) return;
+      const myTerrs = s.territories.filter(t => t.owner === botId);
+      if (myTerrs.length === 0) return;
+      myTerrs.sort((a, b) => a.units - b.units || Number(b.isHeadquarters) - Number(a.isHeadquarters));
+      handleDistribution(myTerrs[0].id, botId);
+      return;
+    }
+
+    if (s.gamePhase !== PHASES.GAME_LOOP) return;
+    if (!s.territories.some(t => t.owner > 0 && t.owner !== botId)) {
+      beginGameTurn(botId);
+      return;
+    }
+
+    if (s.turnSubPhase === SUB_PHASES.REINFORCE || s.turnSubPhase === SUB_PHASES.SPOILS) {
+      if (s.turnSubPhase === SUB_PHASES.REINFORCE) callSupplyDrop(botId);
+      if (s.reinforcementsAvailable <= 0) return;
+      const owned = getBotFront(s, botId);
+      const threatenedHQ = owned.find(entry => entry.territory.isHeadquarters && entry.pressure > 0);
+      const front = owned.filter(entry => entry.exposed).sort((a, b) => b.territory.units - a.territory.units);
+      const target = threatenedHQ || front[0] || owned[0];
+      if (target) placeReinforcement(target.territory.id, botId);
+      return;
+    }
+
+    if (s.turnSubPhase === SUB_PHASES.ATTACK) {
+      const myTerrs = s.territories.filter(t => t.owner === botId && t.units > 1);
+      for (const t of myTerrs) {
+        const targets = (s.adjacencyMap[t.id] || [])
+          .map(nid => s.territories.find(x => x.id === nid))
+          .filter(n => n && n.owner !== botId);
+        for (const target of targets) {
+          if (target.owner === 0 || target.units === 0 || t.units > target.units + 1) {
+            handleAttack(t.id, target.id, botId);
+            return;
+          }
+        }
+      }
+      goToFortify();
+      return;
+    }
+
+    if (s.turnSubPhase === SUB_PHASES.FORTIFY) {
+      const positions = getBotFront(s, botId);
+      const rear = positions.filter(entry => !entry.exposed && !entry.territory.isHeadquarters && entry.territory.units > 1)
+        .sort((a, b) => b.territory.units - a.territory.units);
+      const front = positions.filter(entry => entry.exposed).sort((a, b) => b.pressure - a.pressure);
+      const race = raceIdOf(s.playerProfiles, botId);
+      for (const { territory: source } of rear) {
+        const reachable = fortifyTargets(source, race, s.territories, s.adjacencyMap);
+        const target = front.find(entry => reachable.includes(entry.territory.id));
+        if (target) {
+          handleMove(source.id, target.territory.id);
+          break;
+        }
+      }
+      endTurn();
+    }
+  };
+
+  runAIRef.current = runAI;
+  timeoutRef.current = handleTimeout;
+
+  useEffect(() => {
+    if (paused || suspendAutoplay) return;
+    if (!playerProfiles[currentPlayer]?.isBot) return;
+    if (territories.length === 0) return;
+    if (gamePhase === PHASES.GAME_OVER) return;
+
+    const delay = autoplay
+      ? (gamePhase === PHASES.GAME_LOOP && turnSubPhase === SUB_PHASES.ATTACK ? 1150 : 220)
+      : (gamePhase === PHASES.GAME_LOOP ? 700 : 280);
+    const timer = setTimeout(() => {
+      if (pausedAt.current === null) runAIRef.current(currentPlayer);
+    }, delay);
+    return () => clearTimeout(timer);
+  }, [currentPlayer, gamePhase, turnSubPhase, reinforcementsAvailable, territories, paused, autoplay, suspendAutoplay, playerProfiles]);
+
+  useEffect(() => {
+    if (paused || autoplay) return;
+    const tick = () => {
+      if (pausedAt.current !== null) return;
+      const current = latestRef.current;
+      if (current.pendingAdvance) {
+        setTimeLeft(null);
+        return;
+      }
+      if (current.turnStartTime !== turnStartTime || current.currentPlayer !== currentPlayer
+        || current.gamePhase !== gamePhase || current.turnSubPhase !== turnSubPhase) return;
+      const now = Date.now();
+      setElapsedTime(Math.floor((now - gameStartTime) / 1000));
+
+      const waiting = playerMustPlace({
+        territories,
+        currentPlayer,
+        gamePhase,
+        turnSubPhase,
+        playerArmies,
+        reinforcementsAvailable,
+        adjacencyMap,
+        setupRules,
+        openingPhase
+      });
+
+      if (waiting || gamePhase === PHASES.GAME_OVER) {
+        setTimeLeft(null);
+        return;
+      }
+
+      const duration = getTurnDuration(gamePhase, turnSubPhase);
+      const remaining = Math.max(0, duration - (now - turnStartTime) / 1000);
+      setTimeLeft(Math.ceil(remaining));
+
+      if (remaining <= 0 && expiredTurnRef.current !== turnStartTime) {
+        expiredTurnRef.current = turnStartTime;
+        timeoutRef.current();
+      }
+    };
+
+    tick();
+    const timer = setInterval(tick, 1000);
     return () => clearInterval(timer);
-  }, [gameStartTime, turnStartTime, gamePhase, turnSubPhase, handleTimeout]);
+  }, [gameStartTime, turnStartTime, gamePhase, turnSubPhase, territories, currentPlayer, playerArmies, reinforcementsAvailable, adjacencyMap, setupRules, openingPhase, paused, autoplay]);
+
+  const awaitingPlacement = playerMustPlace({
+    territories,
+    currentPlayer,
+    gamePhase,
+    turnSubPhase,
+    playerArmies,
+    reinforcementsAvailable,
+    adjacencyMap,
+    setupRules,
+    openingPhase
+  });
+
+  let claimableIds = null;
+  let claimAdjacentOnly = false;
+  if (
+    gamePhase === PHASES.SETUP_SELECTION &&
+    currentPlayer === humanPlayerId
+  ) {
+    const options = getClaimOptions({ territories, adjacencyMap, setupRules, openingPhase }, humanPlayerId);
+    claimableIds = options.ids;
+    claimAdjacentOnly = options.adjacentOnly;
+  }
+  const humanTurn = currentPlayer === humanPlayerId;
+  const selected = territories.find(t => t.id === selectedTerritoryId);
+  if (humanTurn && (gamePhase === PHASES.SETUP_HQ || gamePhase === PHASES.SETUP_DISTRIBUTION
+    || (gamePhase === PHASES.GAME_LOOP && (turnSubPhase === SUB_PHASES.REINFORCE || turnSubPhase === SUB_PHASES.SPOILS)))) {
+    claimableIds = territories.filter(t => t.owner === humanPlayerId).map(t => t.id);
+  }
+  if (humanTurn && selected && gamePhase === PHASES.GAME_LOOP) {
+    if (turnSubPhase === SUB_PHASES.ATTACK) {
+      claimableIds = (adjacencyMap[selected.id] || []).filter(id => territories.some(t => t.id === id && t.owner !== humanPlayerId));
+    }
+    if (turnSubPhase === SUB_PHASES.FORTIFY) {
+      claimableIds = fortifyTargets(selected, raceIdOf(playerProfiles, humanPlayerId), territories, adjacencyMap);
+    }
+  }
 
   return {
     gameState: {
       territories,
       visualHexes,
+      routes: config?.initialMapData?.routes,
+      supply: config?.supplyDrops ? supply : null,
+      hasSupplyTarget: config?.supplyDrops && gamePhase === PHASES.GAME_LOOP
+        && supplyTargets(supply, territories, adjacencyMap).length > 0,
       currentPlayer,
       selectedTerritoryId,
       gamePhase,
@@ -1413,19 +1321,34 @@ export const useGameLogic = (config) => {
       combatLog,
       playerArmies,
       reinforcementsAvailable,
+      reinforcementBreakdown,
+      roundStats,
       humanPlayerId,
       playerProfiles,
       lastCombatResult,
-      canReAttack: canReAttack(),
       elapsedTime,
-      timeLeft
+      timeLeft,
+      awaitingPlacement,
+      setupRules,
+      openingPhase,
+      lostHeadquarters,
+      paused,
+      claimAdjacentOnly,
+      claimableIds,
+      commandScore,
+      winnerId,
+      pendingAdvance,
+      commandPosts: setupRules.commandPosts
     },
     actions: {
       handleTerritoryClick,
-      endTurn,
+      confirmHeadquarters: () => confirmHeadquarters(),
+      pause,
+      resume,
       nextPhase,
-      clearCombatResult,
-      reAttack
+      setAdvance,
+      confirmAdvance,
+      callSupplyDrop: () => callSupplyDrop(humanPlayerId)
     }
   };
 };

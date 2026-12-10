@@ -1,5 +1,56 @@
 import { GridGenerator } from 'react-hexgrid';
 
+const DIRECTIONS = [[1, -1], [1, 0], [0, 1], [-1, 1], [-1, 0], [0, -1]];
+
+export function generateBoundedMap(grid, territoryCount, territorySize) {
+  const available = new Map(grid.map(hex => [hex.id, hex]));
+  const target = Math.min(grid.length, territoryCount || Math.max(2, Math.round(grid.length / territorySize)));
+  const nearest = new Map(grid.map(hex => [hex.id, Infinity]));
+  const frontier = [];
+  const territories = [];
+  let seed = grid[Math.floor(Math.random() * grid.length)];
+
+  const claim = (hex, territory) => {
+    available.delete(hex.id);
+    territory.hexIds.push(hex.id);
+    frontier.push({ ...hex, territoryId: territory.id });
+  };
+
+  // Separate the seeds, then grow all of them together. Every claimed cell
+  // extends an existing territory, and the selected map outline stays full.
+  for (let id = 0; id < target; id++) {
+    const territory = { id, hexIds: [], owner: 0, units: 0 };
+    territories.push(territory);
+    claim(seed, territory);
+    let next;
+    let best = -Infinity;
+    for (const hex of available.values()) {
+      const distance = Math.max(Math.abs(hex.q - seed.q), Math.abs(hex.r - seed.r), Math.abs(hex.s - seed.s));
+      const minimum = Math.min(nearest.get(hex.id), distance);
+      nearest.set(hex.id, minimum);
+      const score = minimum + Math.random() * .35;
+      if (score > best) {
+        next = hex;
+        best = score;
+      }
+    }
+    seed = next;
+  }
+
+  const directionOffset = Math.floor(Math.random() * DIRECTIONS.length);
+  for (let index = 0; index < frontier.length; index++) {
+    const cell = frontier[index];
+    for (let step = 0; step < DIRECTIONS.length; step++) {
+      const [dq, dr] = DIRECTIONS[(step + directionOffset) % DIRECTIONS.length];
+      const q = cell.q + dq;
+      const r = cell.r + dr;
+      const neighbor = available.get([q, r, -q - r].join(','));
+      if (neighbor) claim(neighbor, territories[cell.territoryId]);
+    }
+  }
+  return { territories, visualHexes: frontier };
+}
+
 export const generateHexGrid = (size, shape) => {
   if (shape === 'HEXAGON') {
     return GridGenerator.hexagon(size).map(h => ({...h, id: `${h.q},${h.r},${h.s}`}));
@@ -18,6 +69,9 @@ export const generateMap = (size = 4, shape = 'IRREGULAR', territoryCount = null
   // ----------------------------------------
   // If territorySize is NOT provided, default to 4.
   const targetSize = territorySize || 4;
+  if (shape === 'HEXAGON' || shape === 'RECTANGLE') {
+    return generateBoundedMap(generateHexGrid(size, shape), territoryCount, targetSize);
+  }
   
   // Calculate target territory count.
   // We use the 'size' parameter (radius) to determine roughly how big the map should be.

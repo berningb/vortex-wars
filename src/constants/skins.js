@@ -7,10 +7,40 @@ export const TERRITORY_SKINS = [
     description: 'Clean overlays with subtle grid lines.'
   },
   {
+    id: 'territory-solid',
+    name: 'Solid Color',
+    price: 0,
+    description: 'A clean faction-color fill.'
+  },
+  {
+    id: 'territory-contours',
+    name: 'Contour Lines',
+    price: 120,
+    description: 'Thin topographic bands across your land.'
+  },
+  {
+    id: 'territory-chevron',
+    name: 'Field Markings',
+    price: 160,
+    description: 'Repeated tactical chevrons in your faction color.'
+  },
+  {
     id: 'territory-lines',
     name: 'Neon Lines',
     price: 250,
     description: 'Diagonal neon lines across owned territories.'
+  },
+  {
+    id: 'territory-mosaic',
+    name: 'Broken Mosaic',
+    price: 140,
+    description: 'Alternating stone facets in your faction color.'
+  },
+  {
+    id: 'territory-beacons',
+    name: 'Beacon Network',
+    price: 180,
+    description: 'Connected signal marks across your land.'
   },
   {
     id: 'territory-dots',

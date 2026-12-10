@@ -1,582 +1,349 @@
-import React, { useMemo, useEffect, useState, useRef } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import GameBoard from './GameBoard';
-import Flag from './Flag';
-import { useGameLogic } from '../hooks/useGameLogic';
-import { userService } from '../services/userService';
-import { gameService } from '../services/gameService';
-import { getGuestId } from '../utils/guestUtils';
+import { MapRouteKey } from './MapRouteArtwork';
+import { seaRoutes } from '../utils/mapRoutes';
+import BoardDice from './BoardDice';
+import { PLAYER_COLORS } from '../constants/playerColors';
+import { defendingDiceCount, useGameLogic } from '../hooks/useGameLogic';
+import { TERRAIN } from '../utils/terrain';
+import { useAccount } from '../account/AccountContext';
+import { titleName, victoryGold } from '../account/catalog';
+import './match.css';
 
-// Need player colors here for the list (should match GameBoard logic ideally)
-const PLAYER_COLORS_HEX = {
-  0: '#4b5563', // gray-600
-  1: '#2563eb', // blue-600
-  2: '#dc2626', // red-600
-  3: '#16a34a', // green-600
-  4: '#9333ea'  // purple-600
-};
+const TURN_PHASES = ['Reinforce', 'Attack', 'Fortify', 'Spoils'];
 
-const GameView = ({ gameConfig, user, gameId, isMultiplayer, onLeave }) => {
-  const [gameRoom, setGameRoom] = useState(null);
-  const [gameRoomLoaded, setGameRoomLoaded] = useState(!isMultiplayer);
-  
-  // Get current user ID (authenticated or guest)
-  const currentUserId = user ? user.uid : getGuestId();
-  
-  // Track previous color map to preserve colors when players leave
-  const previousColorMapRef = useRef({});
-  
-  // Subscribe to multiplayer game updates
-  useEffect(() => {
-    if (isMultiplayer && gameId) {
-      const unsubscribe = gameService.subscribeToGame(gameId, (game) => {
-        setGameRoom(game);
-        if (game && game.gameState) {
-          setGameRoomLoaded(true);
-        }
-      });
-
-      return () => unsubscribe();
+function getPrompt(state, activeName) {
+  const { gamePhase, turnSubPhase, currentPlayer, humanPlayerId, openingPhase,
+    selectedTerritoryId, claimableIds, playerArmies, reinforcementsAvailable } = state;
+  if (gamePhase === 'GAME_OVER') return 'Match complete';
+  if (currentPlayer !== humanPlayerId) return activeName + ' is taking their turn.';
+  if (gamePhase === 'SETUP_HQ') return 'Choose an owned territory for your headquarters.';
+  if (gamePhase === 'SETUP_SELECTION') {
+    if (openingPhase === 'hidden') return 'Choose your first territory. Picks are revealed together.';
+    if (state.claimAdjacentOnly) return 'Claim a highlighted territory next to your land.';
+    if (state.setupRules.expansion === 'connected' && territoriesOwned(state)) {
+      return 'Your borders are blocked. Claim any open territory to start a new foothold.';
     }
-  }, [isMultiplayer, gameId]);
-  
-  // Update previous color map when gameRoom changes to preserve colors before players leave
-  useEffect(() => {
-    if (isMultiplayer && gameRoom && gameRoom.players) {
-      // Store current player colors before they might leave
-      gameRoom.players.forEach(player => {
-        previousColorMapRef.current[player.playerId] = player.color || 1;
-      });
-      // Also store from gameState.playerColors if available (for initial load)
-      if (gameRoom.gameState?.playerColors) {
-        Object.assign(previousColorMapRef.current, gameRoom.gameState.playerColors);
-      }
-    }
-  }, [isMultiplayer, gameRoom]);
-  
-  // Prepare config for useGameLogic with multiplayer data
-  // Always provide a config (use gameConfig as fallback for multiplayer until loaded)
-  const gameLogicConfig = isMultiplayer && gameRoom && gameRoomLoaded ? {
-    ...gameConfig,
-    isMultiplayer: true,
-    gameId: gameId,
-    userId: currentUserId,
-    gameRoomData: gameRoom,
-    initialGameState: gameRoom.gameState,
-    initialMapData: gameRoom.gameState ? {
-      territories: gameRoom.gameState.territories,
-      visualHexes: gameRoom.gameState.visualHexes
-    } : null
-  } : gameConfig;
-  
-  // Always call useGameLogic (Rules of Hooks - hooks must be called in same order)
-  const { gameState, actions } = useGameLogic(gameLogicConfig);
-  const { territories, gamePhase, turnSubPhase, currentPlayer, playerArmies, reinforcementsAvailable, combatLog, humanPlayerId, playerProfiles, lastCombatResult, canReAttack, elapsedTime, timeLeft } = gameState;
-  const showCombatOverlay = !!(lastCombatResult && (lastCombatResult.attacker === humanPlayerId || lastCombatResult.defender === humanPlayerId));
-  const combatHighlight = !showCombatOverlay && lastCombatResult && lastCombatResult.sourceId && lastCombatResult.targetId
-    ? { sourceId: lastCombatResult.sourceId, targetId: lastCombatResult.targetId }
-    : null;
-
-  const isSetup = gamePhase.startsWith('SETUP');
-  const humanTurn = currentPlayer === humanPlayerId;
-
-  // Handle Game Over - Award Gold (only for authenticated users, not guests)
-  // IMPORTANT: All hooks must be called before any conditional returns
-  useEffect(() => {
-      if (gamePhase === 'GAME_OVER' && user && !isMultiplayer) {
-          // Only award coins/stats for single-player games with authenticated users
-          // Multiplayer games handle this separately, and guests don't get rewards
-          const survivingPlayers = new Set(territories.map(t => t.owner));
-          const isWinner = survivingPlayers.has(humanPlayerId) && survivingPlayers.size === 1; // Simplistic check
-          
-          // Better check: gameLogic combatLog says winner, or we infer. 
-          // Logic: if user has > 0 territories and only user is left.
-          if (isWinner) {
-              userService.awardGold(user.uid, 50);
-              userService.recordWin(user.uid);
-          } else {
-              userService.recordGamePlayed(user.uid);
-          }
-      }
-  }, [gamePhase, user, territories, humanPlayerId, isMultiplayer]);
-
-  // Determine player colors - MUST be called before conditional return
-  const playerColorMap = useMemo(() => {
-      const map = {};
-      
-      // For multiplayer, use colors from game room data
-      if (isMultiplayer && gameRoom && gameRoom.players) {
-        // First, assign colors to active players
-        gameRoom.players.forEach(player => {
-          map[player.playerId] = player.color || 1;
-        });
-        
-        // Preserve colors for players who left (have territories but aren't in players list)
-        // Check territories to find all players who own territories
-        if (gameRoom.gameState && gameRoom.gameState.territories) {
-          const territoryOwners = new Set(
-            gameRoom.gameState.territories
-              .map(t => t.owner)
-              .filter(owner => owner > 0)
-          );
-          const activePlayerIds = new Set(gameRoom.players.map(p => p.playerId));
-          
-          // Get original player colors from gameState if available
-          const originalColors = gameRoom.gameState.playerColors || {};
-          
-          // Use ref to get previous colors before player left
-          const previousColorMap = previousColorMapRef.current;
-          
-          territoryOwners.forEach(playerId => {
-            if (!activePlayerIds.has(playerId) && !map[playerId]) {
-              // Player left - preserve their original color
-              // Priority: 1) stored playerColors in gameState, 2) previous color map from ref, 3) playerId-based
-              let preservedColor = originalColors[playerId] || previousColorMap[playerId];
-              
-              // If not stored, try to infer from playerId (assuming sequential assignment)
-              if (!preservedColor) {
-                preservedColor = playerId <= 4 ? playerId : ((playerId - 1) % 4) + 1;
-              }
-              
-              console.log(`Preserving color for leaving player ${playerId}:`, {
-                fromPlayerColors: originalColors[playerId],
-                fromPreviousMap: previousColorMap[playerId],
-                finalColor: preservedColor,
-                allOriginalColors: originalColors,
-                allPreviousColors: previousColorMap
-              });
-              
-              map[playerId] = preservedColor;
-            }
-          });
-        }
-        
-        // Add bot colors if any (only for new bots, not converted players)
-        if (gameRoom.botCount > 0) {
-          const usedColors = new Set(Object.values(map));
-          const availableColors = [1, 2, 3, 4].filter(c => !usedColors.has(c));
-          const maxPlayerId = Math.max(...Object.keys(map).map(pid => parseInt(pid)), 0);
-          const activePlayerIds = new Set(gameRoom.players.map(p => p.playerId));
-          
-          // Count how many bots are converted players (already have colors)
-          const convertedBotCount = Object.keys(map).filter(pid => {
-            const playerId = parseInt(pid);
-            return !activePlayerIds.has(playerId);
-          }).length;
-          
-          // Add colors for new bots only
-          const newBotsNeeded = Math.max(0, gameRoom.botCount - convertedBotCount);
-          for (let i = 0; i < newBotsNeeded; i++) {
-            const botId = maxPlayerId + 1 + i;
-            map[botId] = availableColors[i % availableColors.length] || (i + 1);
-          }
-        }
-        return map;
-      }
-      
-      // Single player - use gameConfig colors
-      const chosenColor = gameConfig?.playerColor || 1;
-      map[humanPlayerId] = chosenColor; 
-
-      const availableColors = [1, 2, 3, 4].filter(c => c !== chosenColor);
-      let botId = 2;
-      let colorIdx = 0;
-      while (colorIdx < availableColors.length) {
-          map[botId] = availableColors[colorIdx];
-          botId++;
-          colorIdx++;
-      }
-      return map;
-  }, [isMultiplayer, gameRoom, gameConfig, humanPlayerId]);
-
-  // Identify all active players (excluding neutral 0) - MUST be called before conditional return
-  const activePlayerIds = useMemo(() => {
-    // For multiplayer, get all players from playerProfiles or gameRoom (includes all real players + bots)
-    if (isMultiplayer) {
-      // First try playerProfiles
-      if (playerProfiles && Object.keys(playerProfiles).length > 0) {
-        return Object.keys(playerProfiles).map(pid => parseInt(pid)).sort((a, b) => a - b);
-      }
-      // Fallback to gameRoom data if playerProfiles not yet populated
-      if (gameRoom && gameRoom.players) {
-        const ids = gameRoom.players.map(p => p.playerId);
-        // Add bots if any
-        if (gameRoom.botCount > 0) {
-          const maxPlayerId = Math.max(...ids, 0);
-          for (let i = 0; i < gameRoom.botCount; i++) {
-            ids.push(maxPlayerId + 1 + i);
-          }
-        }
-        return ids.sort((a, b) => a - b);
-      }
-    }
-    
-    // Single player - use humanPlayerId + bots
-    const ids = new Set([humanPlayerId]);
-    if (gameConfig?.botCount) {
-        for(let i=0; i<gameConfig.botCount; i++) ids.add(2+i);
-    }
-    return Array.from(ids).sort();
-  }, [isMultiplayer, playerProfiles, gameRoom, gameConfig, humanPlayerId]);
-
-  // Calculate stats for panel - MUST be called before conditional return
-  const playerStats = useMemo(() => {
-      const stats = {};
-      activePlayerIds.forEach(pid => {
-          // Total units on board
-          const onBoard = territories
-            .filter(t => t.owner === pid)
-            .reduce((sum, t) => sum + t.units, 0);
-          
-          // Available reinforcements (only relevant for current player in reinforcement phase or setup)
-          // But technically playerArmies tracks setup pool.
-          // Let's show "Army Size" as total strength (On Board + Reserve)
-          
-          let reserve = 0;
-          if (isSetup) {
-              reserve = playerArmies[pid] || 0;
-          } else if (pid === currentPlayer && turnSubPhase === 'REINFORCE') {
-              reserve = reinforcementsAvailable;
-          }
-
-          stats[pid] = {
-              total: onBoard + reserve,
-              onBoard,
-              reserve
-          };
-      });
-      return stats;
-  }, [territories, playerArmies, reinforcementsAvailable, currentPlayer, turnSubPhase, isSetup, activePlayerIds]);
-  
-  // Show loading screen if multiplayer game room isn't loaded yet
-  // This must come AFTER all hooks are called
-  if (isMultiplayer && !gameRoomLoaded) {
-    return (
-      <div className="h-screen flex items-center justify-center text-white bg-gray-900">
-        <div className="text-center">
-          <div className="animate-spin w-12 h-12 border-4 border-blue-500 border-t-transparent rounded-full mx-auto mb-4"></div>
-          <p>Loading game...</p>
-        </div>
-      </div>
-    );
+    return 'Claim any open territory.';
   }
-
-
-  const getPhaseMessage = () => {
-    if (gamePhase === 'GAME_OVER') return "GAME OVER";
-    if (gamePhase === 'SETUP_SELECTION') return "Select your Starting Region";
-    if (gamePhase === 'SETUP_EXPANSION') return "Expand your Empire (Click adjacent regions)";
-    if (gamePhase === 'GAME_LOOP') {
-        if (!humanTurn) {
-          const currentPlayerProfile = playerProfiles[currentPlayer];
-          const playerName = currentPlayerProfile?.name || `Player ${currentPlayer}`;
-          return `${playerName} is playing...`;
-        }
-        if (turnSubPhase === 'REINFORCE') return `Place Reinforcements (${reinforcementsAvailable} left)`;
-        if (turnSubPhase === 'ATTACK') return "Attack Enemies (Select Source -> Target)";
-        if (turnSubPhase === 'FORTIFY') return "Fortify: Move troops once (Source -> Target)";
+  if (gamePhase === 'SETUP_DISTRIBUTION') return 'Deploy your reserves. ' + playerArmies[humanPlayerId] + ' left.';
+  if (turnSubPhase === 'REINFORCE') return 'Place reinforcements. ' + reinforcementsAvailable + ' left.';
+  if (turnSubPhase === 'SPOILS') return 'Place the armies earned this round. ' + reinforcementsAvailable + ' left.';
+  if (state.pendingAdvance) return 'Choose how many armies advance into the captured territory.';
+  if (selectedTerritoryId === null) {
+    if (turnSubPhase === 'ATTACK' && state.roundStats?.battles > 0) {
+      return 'You can keep attacking. Select another territory with at least two armies.';
     }
-    return "";
-  };
+    return 'Select an owned territory with at least two armies.';
+  }
+  if (!claimableIds?.length) return 'No legal targets from here. Try another territory.';
+  return turnSubPhase === 'ATTACK' ? 'Click a highlighted territory to roll. Click it again to keep attacking.' : 'Select a highlighted ally to fortify.';
+}
 
-  const getActionButtonText = () => {
-      if (turnSubPhase === 'REINFORCE') return 'Start Attacking'; 
-      if (turnSubPhase === 'ATTACK') return 'End Combat (Fortify)';
-      if (turnSubPhase === 'FORTIFY') return 'End Turn';
-      return 'End Turn';
-  };
+function territoriesOwned(state) {
+  return state.territories.some(territory => territory.owner === state.humanPlayerId);
+}
+
+function BattleDetails({ result }) {
+  const hasDetails = result.headquartersBonus || result.mountainBonus || result.huntingBonus
+    || result.marshLimit || result.comebackTriggered || result.armorSaved || result.overwhelmSaved
+    || result.mycelianBonus || result.forestBonus || result.foresight || result.beachhead;
+  if (!hasDetails) return null;
+  return (
+    <section className="match-battle" aria-label="Combat effects">
+      {result.headquartersBonus && <p className="match-muted">HQ defense granted a second die.</p>}
+      {result.mountainBonus && <p className="match-muted">Mountain defense granted a second die.</p>}
+      {result.huntingBonus > 0 && <p className="match-muted">Hunting supplies added +1 to the highest attack die.</p>}
+      {result.marshLimit && <p className="match-muted">Marsh limited the attack to two dice.</p>}
+      {result.comebackTriggered && <p className="match-muted">Comeback turned one lost comparison into a win.</p>}
+      {result.armorSaved && <p className="match-muted">Reinforced Armor saved one defending army.</p>}
+      {result.overwhelmSaved && <p className="match-muted">Overwhelm saved one attacking army.</p>}
+      {result.mycelianBonus > 0 && <p className="match-muted">Proliferation granted one army.</p>}
+      {result.forestBonus && !result.mycelianBonus && <p className="match-muted">Forest capture counts twice toward Proliferation.</p>}
+      {result.beachhead && <p className="match-muted">Beachhead left two armies at the source.</p>}
+    </section>
+  );
+}
+
+function Skirmish({ gameConfig, onLeave, onRematch, matchNumber }) {
+  const { gameState: state, actions } = useGameLogic(gameConfig);
+  const { awardVictory } = useAccount();
+  const [reward, setReward] = useState(0);
+  const [showRoster, setShowRoster] = useState(false);
+  const [inspectedId, setInspectedId] = useState(null);
+  const [showTerrain, setShowTerrain] = useState(true);
+  const menuRef = useRef(null);
+  const { territories, gamePhase, turnSubPhase, currentPlayer, humanPlayerId, playerProfiles,
+    timeLeft, selectedTerritoryId, lastCombatResult, combatLog,
+    lostHeadquarters, setupRules, paused, reinforcementBreakdown, roundStats,
+    commandScore, winnerId, pendingAdvance, commandPosts, supply, hasSupplyTarget } = state;
+
+  const playerIds = useMemo(() => Object.keys(playerProfiles).map(Number), [playerProfiles]);
+  const ownColor = gameConfig?.playerColor || 1;
+  const playerColorMap = useMemo(() => {
+    const botColors = [1, 2, 3, 4, 5, 6].filter(color => color !== ownColor);
+    const colors = { [humanPlayerId]: ownColor };
+    playerIds.filter(id => id !== humanPlayerId).forEach((id, i) => { colors[id] = botColors[i]; });
+    return colors;
+  }, [humanPlayerId, ownColor, playerIds]);
+  useEffect(() => {
+    const menu = menuRef.current;
+    if (paused && !menu.open) menu.showModal();
+    if (!paused && menu.open) menu.close();
+  }, [paused]);
+  const playerName = id => id === humanPlayerId ? 'You' : (playerProfiles[id]?.name || 'Commander');
+  const humanTurn = currentPlayer === humanPlayerId;
+  const isFinished = gamePhase === 'GAME_OVER';
+  const isSetup = gamePhase.startsWith('SETUP');
+  const isHQSelection = gamePhase === 'SETUP_HQ';
+  const battle = lastCombatResult
+    && (lastCombatResult.attacker === humanPlayerId || lastCombatResult.defender === humanPlayerId);
+  const selected = territories.find(t => t.id === selectedTerritoryId);
+  const comebackChance = humanTurn && turnSubPhase === 'ATTACK'
+    && lastCombatResult?.attacker === humanPlayerId && lastCombatResult.sourceId === selectedTerritoryId
+    ? lastCombatResult.nextComebackChance : 0;
+  const inspected = territories.find(t => t.id === inspectedId) || selected;
+  const inspectedTerrain = TERRAIN[inspected?.terrain];
+  const hasTerrain = territories.some(t => t.terrain);
+  const hasHQ = territories.some(t => t.owner === humanPlayerId && t.isHeadquarters);
+  const dropWait = supply ? Math.max(0, (supply.hqReady[humanPlayerId] || 1) - supply.round) : 0;
+  const inspectedDrop = supply?.drops.find(drop => drop.territoryId === inspected?.id);
+  const playerRace = playerProfiles[humanPlayerId]?.race.id;
+  const winningPlayer = isFinished ? winnerId : null;
+  const advanceStay = pendingAdvance
+    ? pendingAdvance.survivors - pendingAdvance.advance + (pendingAdvance.beachhead ? 1 : 0)
+    : 0;
+  const advanceMove = pendingAdvance
+    ? pendingAdvance.advance + (pendingAdvance.mycelianBonus || 0)
+    : 0;
+  useEffect(() => {
+    if (winningPlayer !== humanPlayerId) return;
+    const amount = victoryGold(gameConfig);
+    setReward(awardVictory(`${gameConfig.startedAt}:${matchNumber}`, amount));
+  }, [winningPlayer, humanPlayerId, gameConfig, matchNumber, awardVictory]);
+  const setupPhases = [
+    ['SETUP_SELECTION', 'Claim'],
+    ['SETUP_HQ', 'Headquarters'],
+    ['SETUP_DISTRIBUTION', 'Deploy']
+  ].filter(([id]) => (id !== 'SETUP_SELECTION' || setupRules.claimMode !== 'random')
+    && (id !== 'SETUP_HQ' || setupRules.headquarters));
+  const phases = isSetup ? setupPhases : TURN_PHASES.map(phase => [phase.toUpperCase(), phase]);
 
   return (
-    <div className="h-screen bg-gray-900 text-white p-4 overflow-hidden select-none relative flex flex-col">
-      <header className="mb-2 flex justify-between items-center max-w-7xl mx-auto w-full z-10 relative">
-        <button onClick={onLeave} className="bg-gray-800 p-2 rounded hover:bg-red-900/50 text-xs text-gray-400 hover:text-red-200 transition-colors">
-            ABORT
-        </button>
-
-        <div className="flex flex-col items-center">
-          <h1 className="text-2xl font-bold text-blue-400 drop-shadow-lg tracking-wider">VORTEX WARS</h1>
-          <div className="flex gap-2">
-            <span className="text-xs text-gray-500 tracking-widest uppercase">{gamePhase.replace('_', ' ')}</span>
-            {!isSetup && gamePhase !== 'GAME_OVER' && <span className="text-xs text-yellow-500 tracking-widest uppercase border-l pl-2 border-gray-700">{turnSubPhase}</span>}
-          </div>
+    <div className="match-shell">
+      <header className="match-header">
+        <button className="match-button" onClick={actions.pause}>Menu</button>
+        <div className="match-turn" style={{ '--owner': PLAYER_COLORS[playerColorMap[currentPlayer]] }}>
+          <span className="owner-dot" />
+          <span>{isFinished ? 'Match complete' : humanTurn ? 'Your turn' : playerName(currentPlayer) + '’s turn'}</span>
+          {!isFinished && timeLeft !== null && <span className="match-clock" data-urgent={timeLeft <= 5}>{timeLeft}s</span>}
         </div>
-        
-        <div className="flex gap-4 items-center">
-            {/* Game Timer */}
-            <div className="bg-gray-800 px-3 py-1 rounded border border-gray-700 flex flex-col items-center justify-center min-w-[60px]">
-                 <span className="text-[10px] text-gray-500 leading-none">TIME</span>
-                 <span className="font-mono text-sm font-bold text-gray-300">
-                    {Math.floor(elapsedTime / 60)}:{String(elapsedTime % 60).padStart(2, '0')}
-                 </span>
-            </div>
-
-            {isSetup && (
-                <div className="bg-gray-800 px-4 py-2 rounded-lg border border-blue-500/50">
-                    <span className="text-blue-300 text-sm font-bold">Reserves: {playerArmies[humanPlayerId]}</span>
-                </div>
-            )}
-
-            {/* Turn Timer */}
-            {gamePhase !== 'GAME_OVER' && (
-                <div className={`bg-gray-800 px-3 py-1 rounded border ${timeLeft <= 5 ? 'border-red-500/50 bg-red-900/10' : 'border-gray-700'} flex flex-col items-center justify-center min-w-[60px]`}>
-                     <span className={`text-[10px] leading-none ${timeLeft <= 5 ? 'text-red-400' : 'text-gray-500'}`}>TURN</span>
-                     <span className={`font-mono text-xl font-bold leading-none ${timeLeft <= 5 ? 'text-red-500 animate-pulse' : 'text-white'}`}>
-                        {timeLeft}
-                     </span>
-                </div>
-            )}
-
-            <div className="bg-gray-800 px-4 py-2 rounded-lg border border-gray-700">
-                <span className="text-gray-400 text-sm">Turn: </span>
-                <span className={`font-bold ${humanTurn ? 'text-blue-400' : 'text-red-400'}`}>
-                    {humanTurn ? 'You' : (playerProfiles[currentPlayer]?.name || `Player ${currentPlayer}`)}
-                </span>
-            </div>
-            
-            {!isSetup && humanTurn && gamePhase !== 'GAME_OVER' && turnSubPhase !== 'REINFORCE' && (
-                <button 
-                    onClick={actions.nextPhase}
-                    className="font-bold py-2 px-4 rounded border-b-4 transition-all bg-yellow-600 hover:bg-yellow-500 border-yellow-800 active:border-b-0 active:translate-y-1 text-white"
-                >
-                    {getActionButtonText()}
-                </button>
-            )}
-        </div>
+        {!isFinished && (
+          <ol className="match-phases" aria-label="Match phase">
+            {phases.map(([id, label]) => (
+              <li key={id} aria-current={id === (isSetup ? gamePhase : turnSubPhase) ? 'step' : undefined}>{label}</li>
+            ))}
+          </ol>
+        )}
+        <button className="match-button roster-toggle" aria-expanded={showRoster} aria-controls="commander-roster"
+          onClick={() => setShowRoster(open => !open)}>Commanders</button>
       </header>
 
-      {/* Instruction Overlay */}
-      <div className="absolute top-24 left-1/2 -translate-x-1/2 z-20 pointer-events-none">
-          <div className="bg-black/40 backdrop-blur-md px-6 py-2 rounded-full border border-white/10 text-white/90 font-medium shadow-xl">
-             {getPhaseMessage()}
-          </div>
-      </div>
-      
-      {/* Main Content Area: Board + Sidebar */}
-      <div className="flex-1 flex gap-4 max-w-7xl mx-auto w-full h-full overflow-hidden mt-2 relative">
-          
-          {/* Game Board Container */}
-          <main className="flex-1 flex justify-center items-center border border-gray-700/50 rounded-xl bg-gradient-to-b from-gray-800 to-gray-900 shadow-2xl backdrop-blur-sm relative overflow-hidden">
-            {/* Combat Log Overlay */}
-            <div className="absolute top-4 left-4 z-20 w-64 pointer-events-none flex flex-col gap-1">
-              {combatLog.map((log) => (
-                 <div key={log.id} className="bg-black/60 p-2 rounded text-xs border-l-2 border-yellow-500 text-yellow-100 animate-fade-in">
-                    {log.msg}
-                 </div>
-              ))}
+      <div className="match-body">
+        <main className="match-map" data-board={gameConfig?.boardBackground || 'bg-standard'} aria-label="Territory map">
+          <GameBoard gameState={state} onHexClick={actions.handleTerritoryClick}
+            onInspectTerritory={setInspectedId} playerColorMap={playerColorMap}
+            mapSize={gameConfig?.mapSize} combatHighlight={lastCombatResult} showTerrain={showTerrain} />
+          {battle && <BoardDice result={lastCombatResult} playerName={playerName} />}
+          {hasTerrain && (
+            <button className="match-button terrain-toggle" aria-pressed={showTerrain}
+              onClick={() => setShowTerrain(show => !show)}>Terrain</button>
+          )}
+          {!!(state.routes?.borders?.length || seaRoutes(state.routes).length) && (
+            <details className="match-route-key">
+              <summary>Map routes</summary>
+              <div><MapRouteKey routes={state.routes} /></div>
+            </details>
+          )}
+        </main>
+        <aside className="match-sidebar">
+          <section className={'match-roster' + (showRoster ? ' is-open' : '')} id="commander-roster" aria-label="Commanders">
+            <div className="roster-heading">
+              <h2>Commanders</h2>
+              <button className="match-button roster-toggle" onClick={() => setShowRoster(false)}>Close</button>
             </div>
-
-            {/* GAME OVER Overlay */}
-            {gamePhase === 'GAME_OVER' && (
-                <div className="absolute inset-0 z-50 bg-black/80 flex flex-col items-center justify-center backdrop-blur-sm">
-                    <h1 className="text-6xl font-black text-transparent bg-clip-text bg-gradient-to-r from-yellow-400 to-orange-500 drop-shadow-[0_0_20px_rgba(234,179,8,0.5)] mb-8">
-                        GAME OVER
-                    </h1>
-                    <div className="text-2xl text-white mb-8">
-                        Mission Complete
+            {playerIds.map(id => {
+              const owned = territories.filter(t => t.owner === id);
+              const hq = owned.find(t => t.isHeadquarters);
+              const { race } = playerProfiles[id];
+              return (
+                <div key={id} className="commander" data-active={id === currentPlayer}
+                  style={{ '--owner': PLAYER_COLORS[playerColorMap[id]] }}>
+                  <details>
+                    <summary>
+                      <img src={race.emblem} alt="" />
+                      <span className="commander-name">
+                        <strong>{playerName(id)}</strong>
+                        <span>{race.name}{id === humanPlayerId ? ' · ' + titleName(gameConfig?.commanderTitle) : ''}</span>
+                      </span>
+                      {hq && <span className="hq-status">HQ</span>}
+                      {lostHeadquarters[id] && <span className="hq-status lost">HQ lost</span>}
+                    </summary>
+                    <div className="commander-ability">
+                      <strong>{race.bonusName}</strong>
+                      <p>{race.bonusDesc}</p>
+                      <p>{race.drawback}</p>
                     </div>
-                    <button 
-                        onClick={onLeave}
-                        className="px-8 py-4 bg-blue-600 hover:bg-blue-500 text-white rounded-xl font-bold text-xl shadow-xl transition-all"
-                    >
-                        Return to Menu
-                    </button>
-                </div>
-            )}
-
-            {/* DICE ROLL RESULT OVERLAY (only when human is involved) */}
-            {showCombatOverlay && lastCombatResult && (
-                <div className="absolute inset-0 z-40 bg-black/50 flex items-center justify-center backdrop-blur-sm animate-fade-in">
-                    <div className="bg-gray-900/90 border border-gray-600 p-6 rounded-xl shadow-2xl flex flex-col items-center gap-4 transform scale-110 pointer-events-auto">
-                        <h2 className="text-xl font-black text-white tracking-widest uppercase border-b border-gray-700 pb-2 w-full text-center">
-                            Combat Log
-                        </h2>
-                        
-                        <div className="flex items-center gap-8">
-                            {/* Attacker Side */}
-                            <div className="flex flex-col items-center gap-2">
-                                <div className="flex flex-col items-center gap-1">
-                                    <span className="text-blue-400 font-bold text-sm uppercase">Attacker</span>
-                                    <span className="text-white font-bold text-xs">
-                                        {playerProfiles[lastCombatResult.attacker]?.name || `Player ${lastCombatResult.attacker}`}
-                                    </span>
-                                </div>
-                                <div className="flex gap-2">
-                                    {lastCombatResult.attackerDice.map((val, i) => (
-                                        <div key={i} className={`
-                                            w-10 h-10 rounded-lg flex items-center justify-center text-xl font-black shadow-lg border-2
-                                            ${i < lastCombatResult.defLoss + lastCombatResult.attLoss // Only color compared dice
-                                                ? (lastCombatResult.attackerDice[i] > (lastCombatResult.defenderDice[i] || 0) 
-                                                    ? 'bg-green-600 border-green-400 text-white' // Win
-                                                    : 'bg-red-600 border-red-400 text-white') // Loss
-                                                : 'bg-gray-700 border-gray-600 text-gray-400'} // Unused
-                                        `}>
-                                            {val}
-                                        </div>
-                                    ))}
-                                </div>
-                                <div className="text-red-500 font-bold text-xs">
-                                    -{lastCombatResult.attLoss} Units
-                                </div>
-                            </div>
-
-                            <div className="text-gray-500 font-bold text-2xl">VS</div>
-
-                            {/* Defender Side */}
-                            <div className="flex flex-col items-center gap-2">
-                                <div className="flex flex-col items-center gap-1">
-                                    <span className="text-red-400 font-bold text-sm uppercase">Defender</span>
-                                    <span className="text-white font-bold text-xs">
-                                        {playerProfiles[lastCombatResult.defender]?.name || `Player ${lastCombatResult.defender}`}
-                                    </span>
-                                </div>
-                                <div className="flex gap-2">
-                                    {lastCombatResult.defenderDice.map((val, i) => (
-                                        <div key={i} className={`
-                                            w-10 h-10 rounded-lg flex items-center justify-center text-xl font-black shadow-lg border-2
-                                            ${i < lastCombatResult.defLoss + lastCombatResult.attLoss
-                                                ? (lastCombatResult.defenderDice[i] >= (lastCombatResult.attackerDice[i] || 0) 
-                                                    ? 'bg-green-600 border-green-400 text-white' // Win (Ties win for def)
-                                                    : 'bg-red-600 border-red-400 text-white') // Loss
-                                                : 'bg-gray-700 border-gray-600 text-gray-400'}
-                                        `}>
-                                            {val}
-                                        </div>
-                                    ))}
-                                </div>
-                                <div className="text-red-500 font-bold text-xs">
-                                    -{lastCombatResult.defLoss} Units
-                                </div>
-                            </div>
-                        </div>
-
-                        {lastCombatResult.conquest && (
-                            <div className="mt-2 bg-yellow-600/20 text-yellow-400 px-4 py-1 rounded border border-yellow-600/50 font-bold text-sm animate-pulse">
-                                TERRITORY CONQUERED
-                            </div>
-                        )}
-
-                        {/* Action Buttons */}
-                        <div className="mt-4 flex gap-3">
-                            {!lastCombatResult.conquest && canReAttack && (
-                                <button
-                                    onClick={actions.reAttack}
-                                    className="px-8 py-3 bg-green-600 hover:bg-green-500 text-white rounded-lg font-bold text-sm shadow-lg transition-all transform hover:scale-105 active:scale-95"
-                                >
-                                    AGAIN
-                                </button>
-                            )}
-                            <button
-                                onClick={actions.clearCombatResult}
-                                className="px-8 py-3 bg-blue-600 hover:bg-blue-500 text-white rounded-lg font-bold text-sm shadow-lg transition-all transform hover:scale-105 active:scale-95"
-                            >
-                                CONTINUE
-                            </button>
-                        </div>
-                    </div>
-                </div>
-            )}
-
-            <div className="absolute inset-0 bg-[radial-gradient(circle_at_center,_var(--tw-gradient-stops))] from-blue-900/10 via-transparent to-transparent pointer-events-none"></div>
-            
-            <GameBoard 
-                gameState={gameState} 
-                onHexClick={actions.handleTerritoryClick} 
-                playerColorMap={playerColorMap}
-                mapSize={gameConfig?.mapSize}
-                combatHighlight={combatHighlight}
-            />
-          </main>
-
-          {/* Right Sidebar: Player Stats */}
-          <aside className="w-64 flex flex-col gap-4 h-full">
-              <div className="flex-1 bg-gray-800/90 backdrop-blur border border-gray-700 rounded-xl p-4 shadow-xl flex flex-col overflow-hidden">
-                  <h3 className="text-xs font-bold text-gray-400 uppercase tracking-widest mb-4 border-b border-gray-700 pb-2">
-                      Commanders
-                  </h3>
-                  
-                  <div className="flex flex-col gap-3 overflow-y-auto pr-1">
-                      {activePlayerIds.map(pid => {
-                          const isMe = pid === humanPlayerId;
-                          const isCurrent = pid === currentPlayer;
-                          const colorHex = PLAYER_COLORS_HEX[playerColorMap[pid]];
-                          const stats = playerStats[pid];
-                          const profile = playerProfiles[pid] || { name: 'Unknown', race: { icon: '?', name: 'Unknown' } };
-
-                          return (
-                              <div 
-                                key={pid}
-                                className={`
-                                    relative rounded-lg overflow-hidden transition-all shrink-0 flex items-stretch h-20
-                                    ${isCurrent ? 'bg-gray-700 shadow-lg translate-x-1' : 'bg-gray-800/50 opacity-80'}
-                                `}
-                              >
-                                  {/* Left: Flag Area */}
-                                  <div 
-                                    className="w-16 bg-gray-900/50 flex items-center justify-center p-2 border-r border-gray-700/50 group/flag relative"
-                                    title={`${profile.race.bonusName}: ${profile.race.bonusDesc}`}
-                                  >
-                                      <Flag race={profile.race.id} color={colorHex} seed={pid} />
-                                      
-                                      {/* Tooltip on Hover */}
-                                      <div className="absolute left-full top-0 ml-2 w-48 bg-black/90 text-white text-[10px] p-2 rounded border border-gray-600 shadow-xl opacity-0 group-hover/flag:opacity-100 pointer-events-none z-50 transition-opacity">
-                                          <div className="font-bold text-green-400 mb-1">{profile.race.bonusName}</div>
-                                          <div>{profile.race.bonusDesc}</div>
-                                      </div>
-                                  </div>
-
-                                  {/* Color Line */}
-                                  <div className="w-1.5" style={{ backgroundColor: colorHex }}></div>
-
-                                  {/* Right: Content */}
-                                  <div className="flex-1 p-2 flex flex-col justify-center min-w-0">
-                                      {/* Header */}
-                                      <div className="flex justify-between items-center mb-1">
-                                          <div className="flex flex-col truncate">
-                                            <span className={`font-bold text-sm leading-tight truncate ${isMe ? 'text-white' : 'text-gray-300'}`}>
-                                                {profile.name}
-                                            </span>
-                                            <span className="text-[10px] text-gray-500 uppercase leading-none">{profile.race.name}</span>
-                                          </div>
-                                          {isCurrent && (
-                                              <span className="shrink-0 animate-pulse w-2 h-2 rounded-full bg-yellow-400 shadow-[0_0_8px_rgba(250,204,21,0.8)] ml-1"></span>
-                                          )}
-                                      </div>
-                                      
-                                      {/* Stats */}
-                                      <div className="flex justify-between items-end text-xs mt-1">
-                                          <div className="flex flex-col">
-                                              <span className="text-gray-500 text-[10px] uppercase">Army</span>
-                                              <span className="font-mono text-lg font-bold text-white leading-none">
-                                                  {stats.total}
-                                              </span>
-                                          </div>
-                                          
-                                          {stats.reserve > 0 && (
-                                              <div className="flex flex-col items-end">
-                                                  <span className="text-gray-500 text-[10px] uppercase">Res</span>
-                                                  <span className="font-mono text-green-400 font-bold leading-none">
-                                                      +{stats.reserve}
-                                                  </span>
-                                              </div>
-                                          )}
-                                      </div>
-                                  </div>
-
-                                  {/* Background Gradient for Active Player */}
-                                  {isCurrent && (
-                                      <div 
-                                        className="absolute inset-0 pointer-events-none opacity-10"
-                                        style={{ background: `linear-gradient(90deg, transparent, ${colorHex} 20%, transparent)` }}
-                                      />
-                                  )}
-                              </div>
-                          );
-                      })}
+                  </details>
+                  <div className="commander-stats">
+                    <span><strong>{owned.reduce((total, t) => total + t.units, 0)}</strong> armies</span>
+                    <span><strong>{owned.length}</strong> territories</span>
+                    {commandPosts && <span><strong>{commandScore[id] || 0}/5</strong> points</span>}
                   </div>
+                </div>
+              );
+            })}
+          </section>
+          <section className="match-orders" aria-label="Turn controls">
+            {isFinished ? (
+              <div className="match-action-row">
+                <strong>{winningPlayer === humanPlayerId ? 'Victory' : winningPlayer ? playerName(winningPlayer) + ' wins' : 'Draw'}</strong>
+                {commandPosts && winningPlayer && (commandScore[winningPlayer] || 0) >= 5 && (
+                  <p className="match-muted">Won by holding command posts.</p>
+                )}
+                {reward > 0 && <p className="match-muted">+{reward} gold added to your store balance.</p>}
+                <button className="match-button primary" onClick={onRematch}>Rematch</button>
               </div>
-          </aside>
+            ) : (
+              <div className="match-action-row">
+                <div>
+                  <p className="match-prompt">{getPrompt(state, playerName(currentPlayer))}</p>
+                  {supply && !isSetup && (
+                    <div className="match-supply">
+                      <p>Round {supply.round}{supply.drops.length > 0
+                        && ' \u00b7 ' + supply.drops.length + (supply.drops.length === 1 ? ' marked drop' : ' marked drops')}</p>
+                      {inspectedDrop && <p className="match-muted">Hold this territory through round {inspectedDrop.dueRound} for +{inspectedDrop.armies} armies.</p>}
+                      {humanTurn && hasHQ && !pendingAdvance && (
+                        <button className="match-button" disabled={dropWait > 0 || !hasSupplyTarget}
+                          title="Call in +5 armies on a random frontline territory. Its owner at the end of the next round receives them."
+                          onClick={actions.callSupplyDrop}>{dropWait ? 'HQ airdrop in ' + dropWait + (dropWait === 1 ? ' round' : ' rounds')
+                            : hasSupplyTarget ? 'Call HQ airdrop' : 'No frontline drop target'}</button>
+                      )}
+                    </div>
+                  )}
+                  {comebackChance > 0 && (
+                    <p className="match-muted">{comebackChance}% comeback chance if the next roll against the same territory wins no comparisons.</p>
+                  )}
+                  {humanTurn && !isSetup && turnSubPhase === 'REINFORCE' && reinforcementBreakdown && (
+                    <p className="match-muted">
+                      {reinforcementBreakdown.base} base · +{reinforcementBreakdown.territoryBonus} from {reinforcementBreakdown.bestSupply}
+                      {hasTerrain ? ' connected supply' : ' connected territories'}
+                      {reinforcementBreakdown.ancientBonus ? ' · +1 Dominion' : ''}
+                      {reinforcementBreakdown.divinityBonus ? ' · +2 Divinity' : ''}
+                      {reinforcementBreakdown.outpostBonus ? ' · +1 Outpost Network' : ''}
+                    </p>
+                  )}
+                  {humanTurn && turnSubPhase === 'SPOILS' && reinforcementBreakdown?.kind === 'spoils' && (
+                    <p className="match-muted">
+                      {reinforcementBreakdown.consolation
+                        ? '2 armies to rebuild after a failed attack.'
+                        : [
+                          reinforcementBreakdown.captures
+                            ? reinforcementBreakdown.captures + (reinforcementBreakdown.captures === 1 ? ' for a territory taken' : ' for territories taken')
+                            : null,
+                          reinforcementBreakdown.fought ? '1 for attacking' : null
+                        ].filter(Boolean).join(', ') + '.'}
+                    </p>
+                  )}
+                  {humanTurn && turnSubPhase === 'ATTACK' && roundStats?.battles > 0 && (
+                    <p className="match-muted">Spoils wait until you choose fortify. Other armies can still attack.</p>
+                  )}
+                  {humanTurn && turnSubPhase === 'FORTIFY' && roundStats?.battles > 0 && (
+                    <p className="match-muted">
+                      {roundStats.conquests > 0
+                        ? 'This round earned armies to place after fortify.'
+                        : 'No territory taken. 2 armies to rebuild after fortify.'}
+                    </p>
+                  )}
+                  {inspectedTerrain && (
+                    <div className="terrain-inspector">
+                      <strong>{inspectedTerrain.label} · {inspected.owner > 0 ? playerName(inspected.owner) : 'Neutral'}</strong>
+                      <p className="match-muted">{inspectedTerrain.description}</p>
+                    </div>
+                  )}
+                  {humanTurn && !isSetup && turnSubPhase === 'ATTACK' && selected?.terrain === 'forest' && inspected !== selected && (
+                    <p className="match-muted">Hunting supplies add +1 to your highest attack die.</p>
+                  )}
+                  {humanTurn && !isSetup && turnSubPhase === 'ATTACK' && playerRace === 'mycelian'
+                    && inspected?.terrain === 'forest' && inspected.owner > 0 && inspected.owner !== humanPlayerId && (
+                    <p className="match-muted">Capturing this forest counts twice toward Proliferation.</p>
+                  )}
+                  {humanTurn && !isSetup && turnSubPhase === 'FORTIFY' && playerRace === 'nomad' && hasTerrain && (
+                    <p className="match-muted">An all-plains route extends your reach to four territories. Move up to four armies.</p>
+                  )}
+                  {pendingAdvance?.beachhead && (
+                    <p className="match-muted">Beachhead adds one garrison army on the territory you attacked from.</p>
+                  )}
+                  {inspected?.isCommandPost && (
+                    <p className="match-muted">{inspected.name ? inspected.name + '. ' : ''}Command post. Holding it at the start of your turn scores 1. First to 5 wins.</p>
+                  )}
+                  {isHQSelection && <p className="match-muted">An HQ rolls two defense dice with two armies.</p>}
+                  {!isHQSelection && inspected?.isHeadquarters && (
+                    <p className="match-muted">
+                      {playerName(inspected.owner)} · HQ · {defendingDiceCount(inspected) === 1 ? '1 defense die' : '2 defense dice'}
+                    </p>
+                  )}
+                  {!isHQSelection && inspected && !inspected.isHeadquarters && selectedTerritoryId !== null
+                    && inspected.id !== selectedTerritoryId && state.claimableIds
+                    && !state.claimableIds.includes(inspected.id) && (
+                      <p className="match-muted">That territory is outside this move’s legal targets.</p>
+                    )}
+                </div>
+                {isHQSelection && (
+                  <button className="match-button primary" disabled={selectedTerritoryId === null}
+                    onClick={actions.confirmHeadquarters}>Confirm HQ</button>
+                )}
+                {humanTurn && pendingAdvance && (
+                  <div className="advance-choice">
+                    <p className="match-muted">{advanceMove} advance. {advanceStay} stay behind.</p>
+                    <div className="advance-stepper">
+                      <button className="match-button" disabled={pendingAdvance.advance <= 1}
+                        onClick={() => actions.setAdvance(pendingAdvance.advance - 1)}>Fewer</button>
+                      <strong>{pendingAdvance.advance}</strong>
+                      <button className="match-button" disabled={pendingAdvance.advance >= pendingAdvance.maxAdvance}
+                        onClick={() => actions.setAdvance(pendingAdvance.advance + 1)}>More</button>
+                    </div>
+                    <button className="match-button primary" onClick={actions.confirmAdvance}>Confirm advance</button>
+                  </div>
+                )}
+                {humanTurn && !pendingAdvance && !isSetup && turnSubPhase !== 'REINFORCE' && turnSubPhase !== 'SPOILS' && (
+                  <button className="match-button primary" onClick={actions.nextPhase}>
+                    {turnSubPhase === 'ATTACK' ? 'Go to Fortify' : (roundStats?.battles > 0 ? 'Collect spoils' : 'End turn')}
+                  </button>
+                )}
+              </div>
+            )}
+          </section>
+          {battle && <BattleDetails result={lastCombatResult} />}
+          <details className="match-feed">
+            <summary>Match history</summary>
+            {combatLog.length ? (
+              <ol>{combatLog.map(entry => <li key={entry.id}>{entry.msg}</li>)}</ol>
+            ) : <p className="match-muted">Events will appear here.</p>}
+          </details>
+        </aside>
       </div>
+
+      <dialog ref={menuRef} className="match-dialog" aria-labelledby="match-menu-heading" onCancel={actions.resume}>
+        <h2 id="match-menu-heading">Match menu</h2>
+        <button className="match-button primary" onClick={actions.resume}>Return to board</button>
+        <button className="match-button" onClick={onLeave}>Leave match</button>
+      </dialog>
     </div>
   );
-};
+}
 
-export default GameView;
+export default function GameView(props) {
+  const [matchNumber, setMatchNumber] = useState(0);
+  return <Skirmish key={matchNumber} {...props} matchNumber={matchNumber} onRematch={() => setMatchNumber(number => number + 1)} />;
+}

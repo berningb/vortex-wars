@@ -1,17 +1,51 @@
-import React, { useMemo, useRef, useEffect, useState } from 'react';
+import React, { useId, useMemo, useRef, useEffect, useState } from 'react';
 import { HexGrid, Layout, Hexagon, Text } from 'react-hexgrid';
+import { PLAYER_COLORS } from '../constants/playerColors';
+import { TERRAIN } from '../utils/terrain';
+import MapRouteArtwork from './MapRouteArtwork';
+import { seaRoutes } from '../utils/mapRoutes';
+import TerrainArtwork from './TerrainArtwork';
+import ArmyBadge from './ArmyBadge';
 
-const PLAYER_COLORS = {
-  0: '#4b5563', // gray-600
-  1: '#2563eb', // blue-600
-  2: '#dc2626', // red-600
-  3: '#16a34a', // green-600
-  4: '#9333ea'  // purple-600
-};
+function makeTerritoryPaths(edges) {
+  const boundaries = new Map();
+  const vertex = (x, y) => `${Math.round(x * 1e5) / 1e5},${Math.round(y * 1e5) / 1e5}`;
+  const add = (territoryId, from, to) => {
+    if (territoryId == null) return;
+    if (!boundaries.has(territoryId)) boundaries.set(territoryId, new Map());
+    boundaries.get(territoryId).set(from, to);
+  };
 
-const GameBoard = ({ gameState, onHexClick, playerColorMap, mapSize, combatHighlight }) => {
-  const { visualHexes, territories, selectedTerritoryId, playerProfiles } = gameState;
+  for (const { x1, y1, x2, y2, territoryIds: [first, second] } of edges) {
+    const from = vertex(x1, y1);
+    const to = vertex(x2, y2);
+    add(first, from, to);
+    add(second, to, from);
+  }
+
+  return new Map([...boundaries].map(([territoryId, segments]) => {
+    let path = '';
+    while (segments.size) {
+      const start = segments.keys().next().value;
+      let point = start;
+      path += 'M' + start;
+      while (segments.has(point)) {
+        const next = segments.get(point);
+        segments.delete(point);
+        point = next;
+        if (point === start) break;
+        path += 'L' + point;
+      }
+      path += 'Z';
+    }
+    return [territoryId, path];
+  }));
+}
+
+const GameBoard = ({ gameState, onHexClick, onInspectTerritory, playerColorMap, mapSize, combatHighlight, decorative = false, showTerrain = false }) => {
+  const { visualHexes, territories, selectedTerritoryId, playerProfiles, routes, supply } = gameState;
   const containerRef = useRef(null);
+  const boardId = useId().replace(/:/g, '');
   
   // Viewport State
   const [baseViewBox, setBaseViewBox] = useState(null); // { x, y, w, h }
@@ -42,18 +76,13 @@ const GameBoard = ({ gameState, onHexClick, playerColorMap, mapSize, combatHighl
         const skinId = profile.selectedSkins?.territory || 'territory-default';
         const color = getPlayerColor(owner);
         
-        // Determine background color for seamless stitching
-        let bg = '#0f172a'; // Default slate-900
-        if (skinId === 'territory-dots') bg = '#0b1220';
-        if (skinId === 'territory-bats') bg = '#0a0f1a';
-        
-        patterns.push({ owner, skinId, color, bg });
+        patterns.push({ owner, skinId, color });
       });
     }
     return patterns;
   }, [playerProfiles, playerColorMap]);
 
-  const getPatternId = (owner) => `territory-skin-${owner}`;
+  const getPatternId = owner => `${boardId}-territory-skin-${owner}`;
 
   // Map territory data for easy lookup
   const territoryLookup = useMemo(() => {
@@ -153,7 +182,8 @@ const GameBoard = ({ gameState, onHexClick, playerColorMap, mapSize, combatHighl
           // Calculate actual pixel bounds for pointy-top hexes
           let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
           
-          visualHexes.forEach(hex => {
+          const fitPoints = [...visualHexes, ...seaRoutes(routes).flatMap(route => route.points || [])];
+          fitPoints.forEach(hex => {
               const x = calculatedHexSize * sqrt3 * (hex.q + hex.r / 2);
               const y = calculatedHexSize * 1.5 * hex.r;
               minX = Math.min(minX, x);
@@ -163,8 +193,8 @@ const GameBoard = ({ gameState, onHexClick, playerColorMap, mapSize, combatHighl
           });
 
           // Add padding
-          const paddingX = (maxX - minX) * 0.1;
-          const paddingY = (maxY - minY) * 0.1;
+          const paddingX = Math.max(calculatedHexSize * 1.2, (maxX - minX) * 0.1);
+          const paddingY = Math.max(calculatedHexSize * 1.2, (maxY - minY) * 0.1);
           const viewBoxX = minX - paddingX;
           const viewBoxY = minY - paddingY;
           const viewBoxWidth = (maxX - minX) + paddingX * 2;
@@ -181,9 +211,10 @@ const GameBoard = ({ gameState, onHexClick, playerColorMap, mapSize, combatHighl
       };
 
       updateViewBox();
-      window.addEventListener('resize', updateViewBox);
-      return () => window.removeEventListener('resize', updateViewBox);
-  }, [visualHexes]);
+      const observer = new ResizeObserver(updateViewBox);
+      observer.observe(containerRef.current);
+      return () => observer.disconnect();
+  }, [visualHexes, routes]);
 
   // Track hovered territory for highlighting
   const [hoveredTerritoryId, setHoveredTerritoryId] = useState(null);
@@ -244,7 +275,7 @@ const GameBoard = ({ gameState, onHexClick, playerColorMap, mapSize, combatHighl
                       const y1 = centerY + hexSize * Math.sin(startAngle);
                       const x2 = centerX + hexSize * Math.cos(endAngle);
                       const y2 = centerY + hexSize * Math.sin(endAngle);
-                      edges.push({ x1, y1, x2, y2 });
+                      edges.push({ x1, y1, x2, y2, territoryIds: [myTid, nTid] });
                   }
               }
           });
@@ -253,56 +284,8 @@ const GameBoard = ({ gameState, onHexClick, playerColorMap, mapSize, combatHighl
       return edges;
   }, [visualHexes, hexMap, hexSize]);
 
-  // Calculate perimeter edges ONLY for the hovered territory
-  const hoveredBoundaryEdges = useMemo(() => {
-      if (hoveredTerritoryId === null) return [];
-      
-      const edges = [];
-      const edgeSet = new Set();
-      const sqrt3 = Math.sqrt(3);
-      
-      const territoryHexes = visualHexes.filter(h => h.territoryId === hoveredTerritoryId);
-      
-      territoryHexes.forEach(hex => {
-          const neighbors = [
-            { q: hex.q + 1, r: hex.r - 1, s: hex.s, edgeIndex: 1 }, 
-            { q: hex.q, r: hex.r - 1, s: hex.s + 1, edgeIndex: 2 }, 
-            { q: hex.q - 1, r: hex.r, s: hex.s + 1, edgeIndex: 3 }, 
-            { q: hex.q - 1, r: hex.r + 1, s: hex.s, edgeIndex: 4 }, 
-            { q: hex.q, r: hex.r + 1, s: hex.s - 1, edgeIndex: 5 }, 
-            { q: hex.q + 1, r: hex.r, s: hex.s - 1, edgeIndex: 0 }  
-          ];
-          
-          const centerX = hexSize * sqrt3 * (hex.q + hex.r / 2);
-          const centerY = hexSize * 1.5 * hex.r;
-          const angles = [Math.PI / 6, -Math.PI / 6, -Math.PI / 2, -5 * Math.PI / 6, 5 * Math.PI / 6, Math.PI / 2];
-          
-          neighbors.forEach(neighbor => {
-              const key = `${neighbor.q},${neighbor.r},${neighbor.s}`;
-              const neighborHex = hexMap[key];
-              
-              // Only draw edges where neighbor is NOT in the same territory
-              if (!neighborHex || neighborHex.territoryId !== hoveredTerritoryId) {
-                  const edgeIndex = neighbor.edgeIndex;
-                  const edgeKey1 = `${hex.q},${hex.r},${hex.s}-${edgeIndex}`;
-                  // We don't check edgeKey2 because we only care about this territory's perspective
-                  
-                  if (!edgeSet.has(edgeKey1)) {
-                      edgeSet.add(edgeKey1);
-                      const startAngle = angles[edgeIndex];
-                      const endAngle = angles[(edgeIndex + 1) % 6];
-                      const x1 = centerX + hexSize * Math.cos(startAngle);
-                      const y1 = centerY + hexSize * Math.sin(startAngle);
-                      const x2 = centerX + hexSize * Math.cos(endAngle);
-                      const y2 = centerY + hexSize * Math.sin(endAngle);
-                      edges.push({ x1, y1, x2, y2 });
-                  }
-              }
-          });
-      });
-      return edges;
-  }, [hoveredTerritoryId, visualHexes, hexMap, hexSize]);
-
+  const territoryPaths = useMemo(() => makeTerritoryPaths(boundaryEdges), [boundaryEdges]);
+  const outlinePath = territoryId => territoryPaths.get(territoryId) || '';
 
   // ZOOM & PAN HANDLERS
   // ------------------------------------------------------------
@@ -362,18 +345,18 @@ const GameBoard = ({ gameState, onHexClick, playerColorMap, mapSize, combatHighl
     <div 
         ref={containerRef} 
         className="w-full h-full flex justify-center items-center overflow-hidden game-board-preview cursor-move relative group"
-        onWheel={handleWheel}
-        onMouseDown={handleMouseDown}
+        onWheel={decorative ? undefined : handleWheel}
+        onMouseDown={decorative ? undefined : handleMouseDown}
         onMouseMove={handleMouseMove}
         onMouseUp={handleMouseUp}
         onMouseLeave={handleMouseUp}
     >
       {/* Zoom Controls Overlay */}
-      <div className="absolute bottom-4 right-4 flex flex-col gap-2 z-10 opacity-50 group-hover:opacity-100 transition-opacity">
-        <button onClick={() => setZoom(z => Math.min(z + 0.5, 5))} className="bg-gray-800 text-white w-8 h-8 rounded flex items-center justify-center border border-gray-600 hover:bg-gray-700 font-bold">+</button>
-        <button onClick={() => setZoom(z => Math.max(z - 0.5, 0.5))} className="bg-gray-800 text-white w-8 h-8 rounded flex items-center justify-center border border-gray-600 hover:bg-gray-700 font-bold">-</button>
-        <button onClick={() => { setZoom(1); setPan({x:0,y:0}); }} className="bg-gray-800 text-white px-2 h-8 rounded flex items-center justify-center border border-gray-600 hover:bg-gray-700 text-xs">Reset</button>
-      </div>
+      {!decorative && <div className="board-controls">
+        <button aria-label="Zoom in" onClick={() => setZoom(z => Math.min(z + 0.5, 5))}>+</button>
+        <button aria-label="Zoom out" onClick={() => setZoom(z => Math.max(z - 0.5, 0.5))}>−</button>
+        <button onClick={() => { setZoom(1); setPan({x:0,y:0}); }}>Fit</button>
+      </div>}
 
       <HexGrid width="100%" height="100%" viewBox={currentViewBox}>
         <Layout size={{ x: hexSize, y: hexSize }} flat={false} spacing={1.0} origin={{ x: 0, y: 0 }}>
@@ -381,6 +364,44 @@ const GameBoard = ({ gameState, onHexClick, playerColorMap, mapSize, combatHighl
           <defs>
             {territoryPatterns.map(({ owner, skinId, color }) => {
               const id = getPatternId(owner);
+              if (skinId === 'territory-mosaic' || skinId === 'territory-beacons') {
+                const mosaic = skinId === 'territory-mosaic';
+                return (
+                  <pattern key={id} id={id} patternUnits="userSpaceOnUse" width="24" height="24">
+                    <rect width="24" height="24" fill="#101a25" />
+                    {mosaic ? (
+                      <>
+                        <path d="M0 0H24L0 24ZM24 12V24H12Z" fill={color} opacity=".52" />
+                        <path d="M0 12 12 0M12 24 24 12M0 24 24 0" stroke={color} strokeOpacity=".6" strokeWidth="1" />
+                      </>
+                    ) : (
+                      <>
+                        <path d="M0 6H12V18H24M6 0V24M18 0V24" stroke={color} strokeOpacity=".36" strokeWidth="1" />
+                        <circle cx="6" cy="6" r="2" fill={color} />
+                        <circle cx="18" cy="18" r="2" fill={color} />
+                      </>
+                    )}
+                  </pattern>
+                );
+              }
+              if (skinId === 'territory-solid') {
+                return (
+                  <pattern key={id} id={id} patternUnits="userSpaceOnUse" width="12" height="12">
+                    <rect width="12" height="12" fill={color} />
+                  </pattern>
+                );
+              }
+              if (skinId === 'territory-chevron' || skinId === 'territory-contours') {
+                const chevron = skinId === 'territory-chevron';
+                return (
+                  <pattern key={id} id={id} patternUnits="userSpaceOnUse" width="26" height="20">
+                    <rect width="26" height="20" fill="#0f172a" />
+                    <rect width="26" height="20" fill={color} opacity=".17" />
+                    <path d={chevron ? 'M5 5l8 4 8-4M5 11l8 4 8-4' : 'M0 4C6 4 7 1 13 1S20 4 26 4M0 11C6 11 7 8 13 8S20 11 26 11M0 18C6 18 7 15 13 15S20 18 26 18'}
+                      stroke={color} strokeWidth={chevron ? 2 : 1.3} fill="none" opacity=".8" />
+                  </pattern>
+                );
+              }
               if (skinId === 'territory-lines') {
                 return (
                   <pattern key={id} id={id} patternUnits="userSpaceOnUse" width="12" height="12">
@@ -419,32 +440,83 @@ const GameBoard = ({ gameState, onHexClick, playerColorMap, mapSize, combatHighl
             })}
           </defs>
 
-          {/* 1. Render All Hexes (Background) - Seamless Territories */}
+          <g className="territory-fills" pointerEvents="none">
+            {territories.map(territory => {
+              const path = territoryPaths.get(territory.id);
+              if (!path) return null;
+              const terrain = showTerrain ? TERRAIN[territory.terrain] : null;
+              const color = getPlayerColor(territory.owner);
+              const pattern = territoryPatterns.find(entry => entry.owner === territory.owner);
+              const paint = pattern ? `url(#${getPatternId(territory.owner)})` : color;
+              const overlay = pattern?.skinId === 'territory-default' ? color : paint;
+              return (
+                <g key={territory.id}>
+                  <path d={path} fill={terrain?.color || paint} fillRule="evenodd" />
+                  {terrain && territory.owner > 0 && (
+                    <path d={path} fill={overlay} fillOpacity=".56" fillRule="evenodd" />
+                  )}
+                </g>
+              );
+            })}
+          </g>
+
+          {/* Hit targets stay on the individual hexes. The artwork uses the territory outline. */}
           {visualHexes.map((hex, i) => {
+            if (hex.water) {
+              const waterColor = hex.water === 'lake' ? '#234557' : '#23485a';
+              return <Hexagon key={hex.id} q={hex.q} r={hex.r} s={hex.s}
+                className="water-hex" style={{ fill: waterColor, stroke: waterColor, strokeWidth: '.5px', pointerEvents: 'none' }} />;
+            }
+            if (hex.blocked) return null;
             const territory = territoryLookup[hex.territoryId];
             if (!territory) return null;
-
-            const isSelected = selectedTerritoryId === territory.id;
-            const color = getPlayerColor(territory.owner);
-            const patternId = territory.owner > 0 ? getPatternId(territory.owner) : null;
-            
-            // Find pattern background color to hide seams
-            const patternDef = territoryPatterns.find(p => p.owner === territory.owner);
-            const strokeColor = patternId && patternDef ? patternDef.bg : color;
             
             return (
               <Hexagon 
                 key={i} 
                 q={hex.q} r={hex.r} s={hex.s} 
-                className={`transition-all duration-200 cursor-pointer ${isSelected ? 'brightness-110' : ''}`}
-                style={{ fill: patternId ? `url(#${patternId})` : color, stroke: strokeColor, strokeWidth: '1px' }}
-                onClick={() => onHexClick(hex.territoryId)}
-                onMouseEnter={() => setHoveredTerritoryId(territory.id)}
-                onMouseLeave={() => setHoveredTerritoryId(null)}
+                className="cursor-pointer"
+                style={{ fill: 'transparent', stroke: 'none' }}
+                onClick={onHexClick ? () => onHexClick(hex.territoryId) : undefined}
+                onMouseEnter={decorative ? undefined : () => {
+                  setHoveredTerritoryId(territory?.id ?? null);
+                  onInspectTerritory?.(territory?.id ?? null);
+                }}
+                onMouseLeave={decorative ? undefined : () => {
+                  setHoveredTerritoryId(null);
+                  onInspectTerritory?.(null);
+                }}
               />
             );
           })}
           
+          {showTerrain && hexSize * zoom >= 7 && <TerrainArtwork visualHexes={visualHexes} hexSize={hexSize} />}
+
+          {showTerrain && (
+            <g className="terrain-ownership" pointerEvents="none">
+              {territories.filter(t => t.owner > 0 && TERRAIN[t.terrain]).map(territory => {
+                const path = territoryPaths.get(territory.id);
+                if (!path) return null;
+                const clipId = `${boardId}-ownership-${territory.id}`;
+                const color = getPlayerColor(territory.owner);
+                return (
+                  <g key={territory.id}>
+                    <clipPath id={clipId}>
+                      <path d={path} clipRule="evenodd" />
+                    </clipPath>
+                    <path d={path} fill={color} fillRule="evenodd" fillOpacity=".13" />
+                    <path d={path} className="terrain-owner-edge" clipPath={`url(#${clipId})`}
+                      style={{ '--territory-owner': color }} />
+                  </g>
+                );
+              })}
+            </g>
+          )}
+
+          {gameState.openingPhase !== 'hidden' && gameState.claimableIds?.map(id => (
+            <path key={id} d={outlinePath(id)} fill="#ffffff" fillOpacity=".16" fillRule="evenodd" pointerEvents="none" />
+          ))}
+
           {/* 2. Render Territory Perimeter Borders */}
           <g stroke="#374151" strokeWidth="2" strokeLinecap="round" fill="none">
               {boundaryEdges.map((edge, i) => (
@@ -452,160 +524,108 @@ const GameBoard = ({ gameState, onHexClick, playerColorMap, mapSize, combatHighl
               ))}
           </g>
           
-          {/* 2.5. Render Hover Highlight - SEAMLESS FILL + PERIMETER */}
-          {/* A. Seamless Fill: Render filled hexes with NO stroke or matching stroke */}
-          {hoveredTerritoryId !== null && visualHexes
-             .filter(h => h.territoryId === hoveredTerritoryId)
-             .map((hex, i) => (
-                <Hexagon
-                  key={`hover-fill-${i}`}
-                  q={hex.q} r={hex.r} s={hex.s}
-                  className="fill-yellow-400/20 stroke-yellow-400/20 pointer-events-none"
-                  style={{ strokeWidth: '1px' }} // Match fill to hide seams
-                />
-             ))
-          }
-          
-          {/* B. Perimeter Outline: Render calculated boundary edges */}
-          {hoveredTerritoryId !== null && (
-              <g stroke="#facc15" strokeWidth="3" strokeLinecap="round" fill="none" className="pointer-events-none drop-shadow-[0_0_6px_rgba(250,204,21,0.8)]">
-                  {hoveredBoundaryEdges.map((edge, i) => (
-                      <line key={`hover-edge-${i}`} x1={edge.x1} y1={edge.y1} x2={edge.x2} y2={edge.y2} />
-                  ))}
-              </g>
-          )}
-          
-          {/* 3. Render Selection Outline */}
-          {selectedTerritoryId !== null && visualHexes
-             .filter(h => h.territoryId === selectedTerritoryId)
-             .map((hex, i) => (
-                <Hexagon
-                  key={`sel-${i}`}
-                  q={hex.q} r={hex.r} s={hex.s}
-                  className="fill-white/20 stroke-white stroke-[0.5px] pointer-events-none drop-shadow-[0_0_2px_rgba(255,255,255,0.8)]"
-                />
-             ))
-          }
+          <MapRouteArtwork routes={routes} boundaryEdges={boundaryEdges} hexSize={hexSize} />
 
-          {/* 3.5 Combat highlight for other players */}
+          {territories.filter(territory => territory.isCommandPost).map(territory => (
+            <path key={`post-${territory.id}`} d={outlinePath(territory.id)} className="territory-outline"
+              stroke="#e9c682" strokeWidth="2.5" strokeDasharray="5 4" />
+          ))}
+
+          <path d={outlinePath(hoveredTerritoryId)} className="territory-outline" stroke="#facc15" strokeWidth="2" />
+          <path d={outlinePath(selectedTerritoryId)} className="territory-outline" stroke="#f4efe5" strokeWidth="2" />
           {combatHighlight && (
-            <>
-              {visualHexes
-                .filter(h => h.territoryId === combatHighlight.sourceId)
-                .map((hex, i) => {
-                  const t = territoryLookup[hex.territoryId];
-                  const c = getPlayerColor(t?.owner || 0);
-                  return (
-                    <Hexagon
-                      key={`comb-src-${i}`}
-                      q={hex.q} r={hex.r} s={hex.s}
-                      className="pointer-events-none"
-                      style={{ fill: 'transparent', stroke: c, strokeWidth: '3px', filter: 'drop-shadow(0 0 6px rgba(59,130,246,0.6))' }}
-                    />
-                  );
-                })}
-              {visualHexes
-                .filter(h => h.territoryId === combatHighlight.targetId)
-                .map((hex, i) => {
-                  const t = territoryLookup[hex.territoryId];
-                  const c = getPlayerColor(t?.owner || 0);
-                  return (
-                    <Hexagon
-                      key={`comb-tgt-${i}`}
-                      q={hex.q} r={hex.r} s={hex.s}
-                      className="pointer-events-none"
-                      style={{ fill: 'transparent', stroke: c, strokeWidth: '3px', filter: 'drop-shadow(0 0 6px rgba(248,113,113,0.7))' }}
-                    />
-                  );
-                })}
-            </>
+            <g className="territory-combat">
+              <path d={outlinePath(combatHighlight.sourceId)} className="territory-outline territory-attack"
+                stroke={getPlayerColor(combatHighlight.attacker ?? territoryLookup[combatHighlight.sourceId]?.owner)} strokeWidth="3" />
+              <path d={outlinePath(combatHighlight.targetId)} className="territory-outline territory-defense"
+                stroke={getPlayerColor(combatHighlight.defender ?? territoryLookup[combatHighlight.targetId]?.owner)} strokeWidth="3" />
+            </g>
           )}
 
+          {territories.filter(t => t.terrain === 'bridge').map(territory => (
+            <path key={territory.id} d={outlinePath(territory.id)} className="territory-outline"
+              stroke="#f3ca8b" strokeWidth="2" strokeDasharray="3 2" />
+          ))}
+          {supply?.drops.map(drop => {
+            const pos = textPositions[drop.territoryId];
+            if (!pos) return null;
+            const x = hexSize * (Math.sqrt(3) * (pos.q + pos.r / 2) + .52);
+            const y = hexSize * (1.5 * pos.r - .56);
+            const scale = Math.max(.68, hexSize / 20);
+            return (
+              <g key={drop.territoryId} transform={'translate(' + x + ' ' + y + ') scale(' + scale + ')'}
+                pointerEvents="none" aria-hidden="true">
+                <rect x="-7" y="-6" width="14" height="12" rx="2" fill="#221b13" stroke="#ffcf74" strokeWidth="1.7" />
+                <path d="M-6 0H6 M0-5V5" stroke="#ffcf74" strokeWidth="1.5" />
+              </g>
+            );
+          })}
           {/* 4. Render Unit Counts */}
+          {Object.entries(textPositions).map(([tId, pos]) => {
+            if (!territoryLookup[tId]?.isCommandPost) return null;
+            const scale = hexSize / 22;
+            const shiftX = pos.units > 0 ? -hexSize * 0.62 : 0;
+            const shiftY = pos.units > 0 ? -hexSize * 0.58 : -hexSize * 0.05;
+            return (
+              <Hexagon key={`post-flag-${tId}`} q={pos.q} r={pos.r} s={pos.s} className="pointer-events-none fill-transparent stroke-none">
+                <g transform={`translate(${shiftX} ${shiftY}) scale(${scale})`}>
+                  <title>Command post</title>
+                  <path d="M0-8V8" stroke="#1a1408" strokeWidth="2.4" />
+                  <path d="M0-8H10L6.5-3.5H0Z" fill="#e9c682" stroke="#1a1408" strokeWidth="1.2" />
+                </g>
+              </Hexagon>
+            );
+          })}
+
           {Object.entries(textPositions).map(([tId, pos]) => {
               if (pos.units <= 0) return null;
               
               const profile = playerProfiles && playerProfiles[pos.owner];
-              const race = profile?.race?.id || 'human';
-              
-              // Use PLAYER COLOR for the badge so it matches the territory and the sidebar flag.
-              // (Previously we used race.color which caused the "random color" confusion)
-              const badgeColor = getPlayerColor(pos.owner);
-              const radius = hexSize * 0.45;
-
-              // Generate Race-Specific Icon Shapes (Simplified from Flag.jsx)
-              const renderRaceShapes = () => {
-                 switch(race) {
-                    case 'human': // Geometric/Star
-                        return (
-                           <g opacity="0.8">
-                              <circle cx="0" cy="0" r={radius * 0.7} fill="none" stroke="white" strokeWidth={hexSize * 0.03} opacity="0.5" />
-                              <path d={`M0 ${-radius*0.6} L${radius*0.2} ${radius*0.6} L${-radius*0.5} ${-radius*0.2} L${radius*0.5} ${-radius*0.2} L${-radius*0.2} ${radius*0.6} Z`} fill="white" opacity="0.3" />
-                           </g>
-                        );
-                    case 'cyborg': // Tech/Circuit
-                        return (
-                           <g opacity="0.8">
-                              <rect x={-radius*0.5} y={-radius*0.5} width={radius} height={radius} fill="none" stroke="white" strokeWidth={hexSize * 0.04} opacity="0.5" />
-                              <circle cx={radius*0.4} cy={-radius*0.4} r={radius*0.15} fill="red" />
-                              <line x1={-radius} y1="0" x2={radius} y2="0" stroke="white" strokeWidth={hexSize*0.02} opacity="0.3" />
-                           </g>
-                        );
-                    case 'swarm': // Organic/Spikes
-                        return (
-                           <g opacity="0.8">
-                               <circle cx={-radius*0.3} cy={-radius*0.3} r={radius*0.3} fill="white" opacity="0.3" />
-                               <circle cx={radius*0.3} cy={radius*0.3} r={radius*0.2} fill="white" opacity="0.3" />
-                               <path d={`M0 0 L${radius} 0 L${radius*0.5} ${radius} Z`} fill="white" opacity="0.2" />
-                           </g>
-                        );
-                    case 'ancient': // Rune/Eye
-                        return (
-                           <g opacity="0.8">
-                               <path d={`M0 ${-radius*0.8} L${radius*0.6} 0 L0 ${radius*0.8} L${-radius*0.6} 0 Z`} fill="none" stroke="white" strokeWidth={hexSize*0.03} opacity="0.5" />
-                               <circle cx="0" cy="0" r={radius*0.2} fill="white" opacity="0.8" />
-                           </g>
-                        );
-                    default:
-                        return null;
-                 }
-              };
+              const emblem = profile?.race?.emblem;
+              const size = hexSize * 1.15;
+              const shape = profile?.selectedSkins?.shape;
 
               return (
                   <Hexagon key={`text-${tId}`} q={pos.q} r={pos.r} s={pos.s} className="pointer-events-none fill-transparent stroke-none">
-                      {/* Unit Badge Background Circle */}
-                      <circle 
-                        cx="0" cy="0" 
-                        r={radius} 
-                        fill={badgeColor} 
-                        stroke="white" 
-                        strokeWidth={hexSize * 0.05}
-                        className="drop-shadow-md"
-                      />
-                      
-                      {/* Race Icon Pattern */}
-                      {renderRaceShapes()}
+                      {emblem ? (
+                        <ArmyBadge emblem={emblem} raceId={profile.race.id} count={pos.units} shape={shape}
+                          color={getPlayerColor(pos.owner)} size={size} x={-size / 2} y={-size / 2} />
+                      ) : (
+                        <circle
+                          cx="0"
+                          cy="0"
+                          r={hexSize * 0.45}
+                          fill={getPlayerColor(pos.owner)}
+                          stroke="white"
+                          strokeWidth={hexSize * 0.05}
+                        />
+                      )}
 
-                      {/* Unit Count */}
-                      <text 
+                      {!emblem && <text
                         x="0"
                         y="0"
                         className="fill-white font-black drop-shadow-sm pointer-events-none select-none"
                         textAnchor="middle"
                         dominantBaseline="central"
-                        style={{ 
-                            fontSize: `${hexSize * 0.5}px`, 
+                        style={{
+                            fontSize: `${hexSize * 0.38}px`,
                             paintOrder: 'stroke',
                             stroke: 'black',
                             strokeWidth: `${hexSize * 0.08}px`,
                             pointerEvents: 'none',
                             fontWeight: '900',
-                            fontFamily: 'monospace',
-                            textShadow: '0px 0px 4px rgba(0,0,0,0.8)'
+                            fontFamily: 'monospace'
                         }}
                       >
                         {pos.units}
-                      </text>
+                      </text>}
+                      {territoryLookup[tId]?.isHeadquarters && (
+                        <g transform={`translate(${hexSize * 0.59} ${-hexSize * 0.50}) scale(${hexSize / 24})`}>
+                          <title>Headquarters</title>
+                          <path d="M-7-7H7V1L0 7-7 1Z" fill="#e9c682" stroke="#171b1e" strokeWidth="2" />
+                          <path d="M-4 2V-3H-2V-1H2V-3H4V2Z" fill="#171b1e" />
+                        </g>
+                      )}
                   </Hexagon>
               );
           })}
@@ -613,6 +633,16 @@ const GameBoard = ({ gameState, onHexClick, playerColorMap, mapSize, combatHighl
         </Layout>
       </HexGrid>
       <style>{`
+        .territory-outline { fill: none; pointer-events: none; stroke-linecap: round; stroke-linejoin: round; vector-effect: non-scaling-stroke; }
+        .terrain-owner-edge {
+          fill: none;
+          stroke: var(--territory-owner);
+          stroke: color-mix(in srgb, var(--territory-owner) 82%, #f7fffc);
+          stroke-width: 7px;
+          stroke-linejoin: round;
+          vector-effect: non-scaling-stroke;
+        }
+        .territory-combat .territory-outline { filter: drop-shadow(0 0 3px currentColor); }
         .game-board-preview svg g polygon,
         .game-board-preview svg g path {
             shape-rendering: geometricPrecision;

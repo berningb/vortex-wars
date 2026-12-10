@@ -1,0 +1,791 @@
+import assert from 'node:assert/strict';
+import { createRequire } from 'node:module';
+import { test } from 'node:test';
+import { RACES } from '../src/constants/races.js';
+import { getClaimOptions, resolveOpeningPicks } from '../src/utils/openingSetup.js';
+import { roundSpoils } from '../src/utils/roundSpoils.js';
+import { comebackPercent, resolveCombatRoll } from '../src/utils/combatDice.js';
+
+// Use Vite's bundler so this test needs no additional renderer dependency.
+// The hook runs against a deterministic state/effect harness and a fake clock.
+const require = createRequire(import.meta.url);
+const { build } = createRequire(require.resolve('vite'))('esbuild');
+const out = await build({
+  entryPoints: ['src/hooks/useGameLogic.js'],
+  bundle: true,
+  format: 'esm',
+  platform: 'node',
+  write: false,
+  plugins: [{ name: 'hook-harness', setup(build) {
+    build.onResolve({ filter: /mapGenerator$/ }, () => ({ path: 'map', namespace: 'hooks' }));
+    build.onLoad({ filter: /^map$/, namespace: 'hooks' }, () => ({ contents: 'export function generateMap() { throw new Error("Unexpected map generation"); }' }));
+    build.onResolve({ filter: /^react$/ }, () => ({ path: 'react', namespace: 'hooks' }));
+    build.onLoad({ filter: /^react$/, namespace: 'hooks' }, () => ({
+      contents: 'export const { useState, useEffect, useRef } = globalThis.testHooks;'
+    }));
+  } }]
+});
+const realNow = Date.now;
+const realRandom = Math.random;
+let now = 1000;
+let nextTimer = 1;
+const timers = new Map();
+const schedule = (fn, delay, repeat) => {
+  const id = nextTimer++;
+  timers.set(id, { fn, delay, at: now + delay, repeat });
+  return id;
+};
+Date.now = () => now;
+Math.random = () => 0.99;
+globalThis.setTimeout = (fn, delay) => schedule(fn, delay, false);
+globalThis.setInterval = (fn, delay) => schedule(fn, delay, true);
+globalThis.clearTimeout = globalThis.clearInterval = id => timers.delete(id);
+
+let slots, index, pending, dirty;
+globalThis.testHooks = {
+  useState(initial) {
+    const cell = slots[index++] ??= { value: typeof initial === 'function' ? initial() : initial };
+    return [cell.value, update => {
+      const value = typeof update === 'function' ? update(cell.value) : update;
+      if (!Object.is(value, cell.value)) { cell.value = value; dirty = true; }
+    }];
+  },
+  useRef(value) { return slots[index++] ??= { current: value }; },
+  useEffect(fn, deps) {
+    const cell = slots[index++] ??= {};
+    if (!cell.deps || deps.some((item, i) => !Object.is(item, cell.deps[i]))) {
+      pending.push(() => {
+        cell.cleanup?.();
+        cell.deps = deps;
+        cell.cleanup = fn();
+      });
+    }
+  }
+};
+const mapped = out.outputFiles[0].text;
+const { useGameLogic, defendingDiceCount } = await import('data:text/javascript;base64,' + Buffer.from(mapped).toString('base64'));
+
+const initialMapData = {
+  territories: [0, 1, 2, 3].map(id => ({ id })),
+  visualHexes: [0, 1, 2, 3].map(id => ({ id: id + ',0,' + -id, q: id, r: 0, s: -id, territoryId: id }))
+};
+let result, config, options;
+function render() {
+  let guard = 0;
+  do {
+    assert.ok(guard++ < 30, 'render loop');
+    index = 0;
+    dirty = false;
+    pending = [];
+    result = useGameLogic(config, options);
+    pending.forEach(effect => effect());
+  } while (dirty);
+}
+function reset(overrides, hookOptions) {
+  options = hookOptions;
+  timers.clear();
+  slots = [];
+  config = { initialMapData, botCount: 1, playerRace: 'human', commandPosts: false, ...overrides };
+  render();
+}
+function advance(ms) {
+  const until = now + ms;
+  while (true) {
+    const entry = [...timers].sort((a, b) => a[1].at - b[1].at)[0];
+    if (!entry || entry[1].at > until) break;
+    const [id, timer] = entry;
+    now = timer.at;
+    if (timer.repeat) timer.at += timer.delay;
+    else timers.delete(id);
+    timer.fn();
+    if (dirty) render();
+  }
+  now = until;
+}
+function act(name, ...args) { result.actions[name](...args); render(); }
+const state = () => result.gameState;
+
+
+function seededRandom(seed) {
+  return () => {
+    seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+    return seed / 4294967296;
+  };
+}
+
+function line(count, props = () => ({})) {
+  const ids = Array.from({ length: count }, (_, id) => id);
+  return {
+    territories: ids.map(id => ({ id, ...props(id) })),
+    visualHexes: ids.map(id => ({ id: [id, 0, -id].join(','), q: id, r: 0, s: -id, territoryId: id }))
+  };
+}
+
+function advanceUntil(condition, deadline = 30000) {
+  let elapsed = 0;
+  while (!condition() && elapsed < deadline) {
+    advance(200);
+    elapsed += 200;
+  }
+  assert.ok(condition(), 'Match did not reach the expected state');
+}
+
+function deployAt(territoryId) {
+  let steps = 0;
+  while (state().gamePhase === 'SETUP_DISTRIBUTION' || state().turnSubPhase === 'REINFORCE') {
+    assert.ok(steps++ < 200, 'Deployment or reinforcement did not finish');
+    if (state().currentPlayer === 1) act('handleTerritoryClick', territoryId);
+    else advance(280);
+  }
+}
+
+function checkState(previous) {
+  const s = state();
+  const living = new Set();
+  for (const territory of s.territories) {
+    assert.ok(Number.isInteger(territory.units) && territory.units >= 0);
+    if (territory.owner > 0) {
+      assert.ok(territory.units >= 1, 'Owned territory has no garrison');
+      assert.ok(s.playerProfiles[territory.owner]);
+      living.add(territory.owner);
+    } else {
+      assert.equal(territory.units, 0);
+      assert.ok(!territory.isHeadquarters);
+    }
+  }
+  for (const owner of living) {
+    const headquarters = s.territories.filter(t => t.owner === owner && t.isHeadquarters);
+    assert.ok(headquarters.length <= 1);
+    if (s.lostHeadquarters[owner]) assert.equal(headquarters.length, 0);
+  }
+  assert.ok(s.reinforcementsAvailable >= 0);
+  if (s.gamePhase === 'GAME_LOOP') assert.ok(living.has(s.currentPlayer), 'Eliminated player received a turn');
+  if (s.gamePhase === 'GAME_OVER') assert.ok(living.size <= 1);
+  if (s.lastCombatResult !== previous?.lastCombatResult && s.lastCombatResult) {
+    const roll = s.lastCombatResult;
+    for (const die of [...roll.attackerDice, ...roll.defenderDice]) assert.ok(die >= 1 && die <= 6);
+    if (roll.conquest) assert.equal(s.territories.find(t => t.id === roll.targetId).owner, roll.attacker);
+  }
+}
+
+test('crowded hidden openings keep all commanders in the match', () => {
+  for (let count = 2; count <= 6; count++) {
+    const territories = line(count).territories.map(t => ({ ...t, owner: 0 }));
+    const adjacency = Object.fromEntries(territories.map(t => [t.id, [t.id - 1, t.id + 1].filter(id => id >= 0 && id < count)]));
+    for (let seed = 1; seed <= 30; seed++) {
+      Math.random = seededRandom(seed);
+      const picks = Object.fromEntries(territories.map(t => [t.id + 1, seed % 2 ? 0 : t.id % 3]));
+      const resolved = resolveOpeningPicks(picks, territories, adjacency);
+      assert.equal(new Set(resolved.territories.map(t => t.owner)).size, count);
+      assert.ok(resolved.territories.every(t => t.owner > 0 && t.units === 1));
+    }
+  }
+});
+
+test('a blocked claimant can start a foothold and then must expand from owned land', () => {
+  const territories = line(5).territories.map((t, id) => ({ ...t, owner: [1, 2, 0, 0, 0][id] }));
+  const s = { territories, openingPhase: 'open', setupRules: { expansion: 'connected' },
+    adjacencyMap: { 0: [1], 1: [0, 2], 2: [1, 3], 3: [2, 4], 4: [3] } };
+  assert.deepEqual(getClaimOptions(s, 1), { ids: [2, 3, 4], adjacentOnly: false });
+  territories[4].owner = 1;
+  assert.deepEqual(getClaimOptions(s, 1), { ids: [3], adjacentOnly: true });
+});
+
+test('HQ timeout honors a valid selection, and pause blocks confirmation and the countdown', () => {
+  Math.random = () => .99;
+  reset({ claimMode: 'random' });
+  act('handleTerritoryClick', 1);
+  assert.equal(state().selectedTerritoryId, null);
+  act('handleTerritoryClick', 0);
+  act('pause');
+  act('confirmHeadquarters');
+  advance(30000);
+  assert.equal(state().gamePhase, 'SETUP_HQ');
+  act('resume');
+  advance(16000);
+  assert.equal(state().gamePhase, 'SETUP_DISTRIBUTION');
+  assert.equal(state().territories.find(t => t.id === 0).isHeadquarters, true);
+  assert.equal(state().territories.filter(t => t.isHeadquarters).length, 2);
+});
+
+test('HQ capture keeps the defender alive and captures earn spoils exactly once', () => {
+  Math.random = () => .99;
+  reset({ claimMode: 'random' });
+  act('handleTerritoryClick', 0);
+  act('confirmHeadquarters');
+  deployAt(2);
+  assert.equal(state().turnSubPhase, 'ATTACK');
+  act('handleTerritoryClick', 2);
+  assert.deepEqual([...state().claimableIds].sort(), [1, 3]);
+  const attack = target => {
+    let roll = 0;
+    Math.random = () => roll++ < 3 ? .99 : .01;
+    act('handleTerritoryClick', target);
+    checkState();
+  };
+  for (let i = 0; i < 15 && !state().lostHeadquarters[2]; i++) attack(3);
+  assert.equal(state().lostHeadquarters[2], true);
+  assert.equal(state().territories[3].isHeadquarters, false);
+  assert.equal(state().territories[1].owner, 2);
+  assert.equal(state().gamePhase, 'GAME_LOOP');
+  act('nextPhase');
+  act('nextPhase');
+  assert.equal(state().turnSubPhase, 'SPOILS');
+  const before = state().reinforcementsAvailable;
+  assert.equal(before, 2);
+  act('handleTerritoryClick', 1);
+  assert.equal(state().reinforcementsAvailable, before);
+  act('nextPhase');
+  assert.equal(state().turnSubPhase, 'SPOILS');
+  for (let i = 0; i < before; i++) act('handleTerritoryClick', 3);
+  assert.equal(state().currentPlayer, 2);
+  advanceUntil(() => state().currentPlayer === 1);
+  assert.equal(state().lostHeadquarters[2], true);
+  assert.ok(!state().territories.some(t => t.owner === 2 && t.isHeadquarters));
+});
+
+test('the last capture ends the match immediately and keeps the final dice available', () => {
+  Math.random = () => .99;
+  const initialMapData = line(2, id => ({ owner: id + 1, units: id === 0 ? 12 : 1, isHeadquarters: true }));
+  reset({ initialMapData, demoStartInCombat: true }, { autoplay: true });
+  let roll = 0;
+  Math.random = () => roll++ < 3 ? .99 : .01;
+  advance(1150);
+  assert.equal(state().gamePhase, 'GAME_OVER');
+  assert.equal(state().lastCombatResult.conquest, true);
+  assert.equal(state().lastCombatResult.headquarters, true);
+  assert.equal(state().reinforcementsAvailable, 0);
+  const match = state().territories;
+  act('handleTerritoryClick', 0);
+  act('nextPhase');
+  advance(30000);
+  assert.deepEqual(state().territories, match);
+});
+
+test('a human who loses their HQ still receives a playable turn on surviving land', () => {
+  const initialMapData = line(5, id => ({
+    owner: id === 0 || id === 2 ? 1 : 2,
+    units: [1, 12, 45, 1, 1][id],
+    isHeadquarters: id === 0 || id === 4
+  }));
+  Math.random = () => .99;
+  reset({ initialMapData, demoStartInCombat: true }, { autoplay: true });
+  act('nextPhase');
+  act('nextPhase');
+  advanceUntil(() => state().currentPlayer === 2 && state().turnSubPhase === 'ATTACK');
+  let roll = 0;
+  Math.random = () => roll++ < 3 ? .99 : .01;
+  advanceUntil(() => state().lostHeadquarters[1]);
+  assert.equal(state().territories[0].owner, 2);
+  assert.equal(state().territories[0].isHeadquarters, false);
+  assert.equal(state().territories[2].owner, 1);
+  advanceUntil(() => state().currentPlayer === 1);
+  assert.equal(state().turnSubPhase, 'REINFORCE');
+  assert.deepEqual(state().claimableIds, [2]);
+  assert.ok(state().reinforcementsAvailable >= 3);
+});
+
+test('timers advance combat and fortify, while required placements remain available', () => {
+  Math.random = () => .99;
+  reset({ initialMapData: line(6), claimMode: 'select', hiddenOpening: false, headquarters: false });
+  for (let pick = 0; pick < 3; pick++) {
+    act('handleTerritoryClick', pick);
+    advance(280);
+  }
+  assert.ok(!state().territories.some(t => t.isHeadquarters));
+  advance(60000);
+  assert.equal(state().gamePhase, 'SETUP_DISTRIBUTION');
+  deployAt(0);
+  act('pause');
+  act('nextPhase');
+  advance(60000);
+  assert.equal(state().turnSubPhase, 'ATTACK');
+  act('resume');
+  advanceUntil(() => state().turnSubPhase === 'FORTIFY', 32000);
+  advanceUntil(() => state().currentPlayer === 2, 17000);
+});
+
+test('Vanguard beachheads conserve armies and trigger once per turn', () => {
+  combatFixture([12, 1, 1, 1], 'vanguard', 'human');
+  assert.ok(attackWith(0, 1, [.9, .9, .9, .1]).beachhead);
+  assert.deepEqual([state().territories[0].units, state().territories[1].units], [2, 10]);
+  assert.equal(attackWith(1, 2, [.9, .9, .9, .1]).beachhead, false);
+  assert.equal(state().territories[1].units, 1);
+
+  combatFixture([2, 1, 1], 'vanguard', 'human');
+  assert.equal(attackWith(0, 1, [.9, .1]).beachhead, false);
+  assert.equal(state().territories[1].units, 1);
+});
+
+test('Warden forts add militia only on an enemy border', () => {
+  const initialMapData = line(4, id => ({ owner: id < 3 ? 1 : 2, units: 3 }));
+  for (const [source, target, expectedUnits] of [[1, 2, 6], [0, 1, 5]]) {
+    reset({ initialMapData, demoStartInCombat: true, demoRaces: ['warden'] }, { autoplay: true });
+    act('nextPhase');
+    act('handleTerritoryClick', source);
+    act('handleTerritoryClick', target);
+    assert.equal(state().territories[source].units, 1);
+    assert.equal(state().territories[target].units, expectedUnits);
+    assert.equal(state().currentPlayer, 2);
+  }
+});
+
+test('Seers keep the better die and cannot reroll twice in one turn', () => {
+  combatFixture([5, 4], 'seer', 'human');
+  let result = attackWith(0, 1, [.1, .2, .6, .5, .99]);
+  assert.deepEqual(result.foresight, { original: 2, rerolled: 6, kept: 6 });
+  assert.equal(result.attackerDice[0], 6);
+  result = attackWith(0, 1, [.1, .1, .9, .99]);
+  assert.equal(result.foresight, null);
+  assert.equal(result.attackerDice[0], 1);
+});
+
+test('Stewards earn one reinforcement for two qualifying regions and none when joined', () => {
+  for (const [owners, expected] of [[[1, 1, 2, 1, 1, 2], 1], [[1, 1, 1, 1, 2, 2], 0]]) {
+    Math.random = () => .99;
+    const initialMapData = line(owners.length, id => ({ owner: owners[id], units: owners[id] === 1 ? 14 : 1 }));
+    reset({ initialMapData, demoStartInCombat: true, demoRaces: ['steward', 'human'] }, { autoplay: true });
+    act('nextPhase');
+    act('nextPhase');
+    advanceUntil(() => state().currentPlayer === 1);
+    assert.equal(state().reinforcementBreakdown.outpostBonus, expected);
+  }
+});
+
+test('mountains, farmland, woods and marshes compose with the dice and economy rules', () => {
+  assert.equal(defendingDiceCount({ units: 2, terrain: 'hills', isHeadquarters: true }), 2);
+  const biomes = ['hills', 'hills', 'farmland', 'hills', 'hills', 'forest', 'marsh'];
+  Math.random = () => .99;
+  reset({ initialMapData: line(12, id => ({ terrain: biomes[id] || 'plains' })),
+    claimMode: 'select', hiddenOpening: false, headquarters: false });
+  for (let pick = 0; pick < 6; pick++) {
+    act('handleTerritoryClick', pick);
+    advance(280);
+  }
+  deployAt(5);
+  assert.equal(state().reinforcementBreakdown.bestSupply, 3);
+  assert.equal(state().reinforcementBreakdown.territoryBonus, 1);
+  act('handleTerritoryClick', 5);
+  act('handleTerritoryClick', 6);
+  const roll = state().lastCombatResult;
+  assert.ok(roll.marshLimit);
+  assert.deepEqual(roll.attackerDice, [6, 6]);
+  assert.equal(roll.huntingBonus, 1);
+  assert.equal(roll.attackerWon[0], true);
+});
+
+test('spoils distinguish no combat, failed attacks, and capped captures', () => {
+  assert.equal(roundSpoils().amount, 0);
+  assert.equal(roundSpoils({ battles: 3 }).amount, 2);
+  assert.equal(roundSpoils({ battles: 1, conquests: 1 }).amount, 2);
+  assert.equal(roundSpoils({ battles: 5, conquests: 4 }).amount, 3);
+});
+
+test('bots reinforce the front and fortify through friendly land', () => {
+  Math.random = () => .99;
+  const board = line(6, id => ({ owner: id < 3 ? 1 : 2, units: [1, 5, 2, 15, 1, 1][id] }));
+  reset({ initialMapData: board, demoStartInCombat: true }, { autoplay: true });
+  advanceUntil(() => state().currentPlayer === 2);
+  assert.ok(state().territories[2].units >= 6, 'Bot should move spare rear units to the border');
+  const borderBefore = state().territories[3].units;
+  advanceUntil(() => state().turnSubPhase === 'ATTACK');
+  assert.ok(state().territories[3].units > borderBefore);
+});
+
+
+function combatFixture(units, attacker, defender, terrain = []) {
+  Math.random = () => .99;
+  reset({
+    initialMapData: line(units.length, id => ({
+      units: units[id], terrain: terrain[id], owner: id === 0 ? 1 : 2
+    })),
+    demoStartInCombat: true,
+    demoRaces: [attacker, defender]
+  }, { autoplay: true });
+}
+
+function attackWith(source, target, rolls) {
+  let index = 0;
+  Math.random = () => rolls[index++] ?? .01;
+  if (state().selectedTerritoryId !== source) act('handleTerritoryClick', source);
+  act('handleTerritoryClick', target);
+  return state().lastCombatResult;
+}
+
+test('Infernal mirror ties use one chance, and Cyborg and Swarm can preserve armies', () => {
+  combatFixture([2, 1], 'infernal', 'infernal');
+  let roll = attackWith(0, 1, [.5, .5, .3, .1]);
+  assert.equal(roll.attLoss, 1);
+  assert.equal(roll.defLoss, 0);
+
+  combatFixture([2, 1], 'infernal', 'infernal');
+  roll = attackWith(0, 1, [.5, .5, .1]);
+  assert.equal(roll.defLoss, 1);
+
+  combatFixture([2, 1], 'human', 'cyborg');
+  roll = attackWith(0, 1, [.9, .1, .05]);
+  assert.ok(roll.armorSaved);
+  assert.equal(roll.defLoss, 0);
+
+  combatFixture([2, 1], 'swarm', 'human');
+  roll = attackWith(0, 1, [.1, .9, .05]);
+  assert.ok(roll.overwhelmSaved);
+  assert.equal(roll.attLoss, 0);
+});
+
+test('Titan stack thresholds change the rolled dice count', () => {
+  for (const [units, dice] of [[4, 1], [5, 2], [8, 2], [9, 3]]) {
+    combatFixture([units, 1], 'titan', 'human');
+    assert.equal(attackWith(0, 1, []).attackerDice.length, dice);
+  }
+});
+
+test('comeback ramps after three losses and changes only one comparison', () => {
+  assert.deepEqual(Array.from({ length: 9 }, (_, losses) => comebackPercent(losses)),
+    [0, 0, 0, 10, 20, 30, 40, 50, 50]);
+  const source = { units: 5 };
+  const target = { units: 3 };
+  const resolve = (losingStreak, values) => {
+    let index = 0;
+    return resolveCombatRoll({ source, target, losingStreak, random: () => values[index++] });
+  };
+  const twoLosses = resolve(2, [.1, .1, .9, .9]);
+  assert.deepEqual([twoLosses.attLoss, twoLosses.defLoss, twoLosses.nextComebackChance], [2, 0, 10]);
+  const thirdLoss = resolve(3, [.1, .1, .9, .9, .05]);
+  assert.ok(thirdLoss.comebackTriggered);
+  assert.deepEqual([thirdLoss.attLoss, thirdLoss.defLoss, thirdLoss.nextComebackChance], [1, 1, 0]);
+  const ordinaryWin = resolve(8, [.9, .9, .1, .1]);
+  assert.equal(ordinaryWin.comebackTriggered, false);
+  assert.equal(ordinaryWin.nextComebackChance, 0);
+  const failedComeback = resolve(3, [.1, .1, .9, .9, .12]);
+  assert.equal(failedComeback.nextComebackChance, 20);
+});
+
+test('comeback applies to repeated attacks from one stack against one target', () => {
+  Math.random = () => .99;
+  const board = line(3, id => ({ owner: id === 1 ? 1 : 2, units: id === 1 ? 12 : 1 }));
+  reset({ initialMapData: board, demoStartInCombat: true }, { autoplay: true });
+  for (let attempt = 0; attempt < 3; attempt++) {
+    assert.equal(attackWith(1, 0, [.1, .1, .1, .99]).defLoss, 0);
+  }
+  assert.equal(state().lastCombatResult.nextComebackChance, 10);
+  const changedTarget = attackWith(1, 2, [.1, .1, .99, .01]);
+  assert.equal(changedTarget.comebackChance, 0);
+  assert.equal(changedTarget.nextLosingStreak, 1);
+  assert.equal(changedTarget.defLoss, 0);
+});
+
+test('Specter recovery is limited to one army between turns', () => {
+  combatFixture([12, 1, 1, 1], 'human', 'specter');
+  attackWith(0, 1, [.9, .9, .9, .1, .1, .1]);
+  assert.equal(state().territories[2].units, 2);
+  let result = attackWith(1, 2, [.9, .9, .9, .1]);
+  assert.equal(result.conquest, false);
+  result = attackWith(1, 2, [.9, .9, .9, .1]);
+  assert.ok(result.conquest);
+  assert.equal(state().territories[3].units, 1);
+});
+
+test('Mycelians count a forest twice and can only earn one Proliferation bonus per turn', () => {
+  combatFixture([18, 1, 1, 1, 1, 1], 'mycelian', 'human', ['plains', 'forest', 'plains', 'forest', 'forest', 'plains']);
+  for (let source = 0; source < 4; source++) {
+    const result = attackWith(source, source + 1, [.9, .9, .9, .1]);
+    assert.ok(result.conquest);
+    assert.equal(result.mycelianBonus, source === 1 ? 1 : 0);
+  }
+});
+
+test('Nomad four-step fortification requires uninterrupted plains and moves at most four armies', () => {
+  for (const interrupted of [false, true]) {
+    const board = line(6, id => ({ owner: id < 5 ? 1 : 2, units: id === 0 ? 10 : 1,
+      terrain: interrupted && id === 2 ? 'hills' : 'plains' }));
+    reset({ initialMapData: board, demoRaces: ['nomad'], demoStartInCombat: true }, { autoplay: true });
+    act('nextPhase');
+    act('handleTerritoryClick', 0);
+    assert.equal(state().claimableIds.includes(4), !interrupted);
+    act('handleTerritoryClick', 4);
+    assert.equal(state().territories[4].units, interrupted ? 1 : 5);
+    if (!interrupted) assert.equal(state().currentPlayer, 2);
+  }
+});
+
+test('Celestials earn Divinity after a peaceful turn and Ancients earn Dominion on six connected territories', () => {
+  Math.random = () => .99;
+  reset({ claimMode: 'random', headquarters: false, playerRace: 'celestial' });
+  deployAt(0);
+  assert.equal(state().reinforcementBreakdown.divinityBonus, 0);
+  act('nextPhase');
+  act('nextPhase');
+  advanceUntil(() => state().currentPlayer === 1);
+  assert.equal(state().reinforcementBreakdown.divinityBonus, 2);
+
+  Math.random = () => .99;
+  reset({ initialMapData: line(12), claimMode: 'select', hiddenOpening: false,
+    headquarters: false, playerRace: 'ancient' });
+  for (let pick = 0; pick < 6; pick++) {
+    act('handleTerritoryClick', pick);
+    advance(280);
+  }
+  deployAt(0);
+  assert.equal(state().reinforcementBreakdown.ancientBonus, 1);
+});
+
+test('seeded skirmishes exercise every race with two to six commanders', () => {
+  for (const [index, race] of RACES.entries()) {
+    for (const count of [2, 4, 6]) {
+      Math.random = seededRandom(index * 313 + count);
+      const initialMapData = line(count * 3, id => ({
+        terrain: [undefined, 'plains', 'hills', 'marsh', 'farmland', 'forest'][id % 7]
+      }));
+      reset({ initialMapData, botCount: count - 1, hiddenOpening: index % 2 === 0,
+        claimMode: index % 2 === 0 ? 'select' : 'random',
+        expansion: index % 3 === 0 ? 'anywhere' : 'connected',
+        headquarters: index % 3 !== 0, demoRaces: [race.id] }, { autoplay: true });
+      let combatSeen = false;
+      for (let step = 0; step < 600 && state().gamePhase !== 'GAME_OVER'; step++) {
+        const previous = state();
+        advance(250);
+        combatSeen ||= !!state().lastCombatResult;
+        checkState(previous);
+      }
+      assert.ok(combatSeen, race.name + ' should reach combat against ' + (count - 1) + ' opponents');
+    }
+  }
+  Date.now = realNow;
+  Math.random = realRandom;
+});
+
+test('scaled, rerolled pass maps place unclaimable walls between three reachable gates', async () => {
+  const { territoryAdjacency } = await import('../src/utils/mapRoutes.js');
+  const bundled = await build({
+    stdin: {
+      contents: "export { generateHighPass } from './src/maps/highPass.js'; export { generateMap } from './src/utils/mapGenerator.js'; export { generatePassMap } from './src/utils/passMap.js';",
+      resolveDir: process.cwd()
+    },
+    bundle: true, format: 'esm', platform: 'node', write: false
+  });
+  const { generateHighPass, generateMap, generatePassMap } = await import(
+    'data:text/javascript;base64,' + Buffer.from(bundled.outputFiles[0].text).toString('base64')
+  );
+
+  function check(map, highPass) {
+    const { territories, visualHexes } = map;
+    const walls = visualHexes.filter(hex => hex.blocked);
+    assert.ok(walls.length > 0);
+    assert.ok(walls.every(hex => hex.territoryId === null));
+    assert.equal(new Set(visualHexes.map(hex => hex.id)).size, visualHexes.length);
+    const land = new Set(territories.flatMap(t => t.hexIds));
+    assert.equal(land.size + walls.length, visualHexes.length);
+    assert.ok(walls.every(wall => !land.has(wall.id)));
+    const adjacency = territoryAdjacency(territories, visualHexes);
+    const reach = (start, blocked = []) => {
+      const reached = new Set([start]);
+      for (const id of reached) {
+        for (const neighbor of adjacency[id]) if (!blocked.includes(neighbor)) reached.add(neighbor);
+      }
+      return reached;
+    };
+    assert.equal(reach(0).size, territories.length);
+    if (highPass) {
+      const passes = territories.filter(t => t.isCommandPost).map(t => t.id);
+      assert.equal(passes.length, 3);
+      assert.ok(reach(0, passes).size < territories.length - passes.length);
+      for (const pass of passes) assert.equal(reach(0, passes.filter(id => id !== pass)).size, territories.length - 2);
+    }
+  }
+
+  try {
+    for (const size of [4, 8, 12, 15]) {
+      Math.random = seededRandom(size);
+      check(generateHighPass(size, 4), true);
+      for (const shape of ['IRREGULAR', 'RECTANGLE', 'HEXAGON']) {
+        check(generatePassMap(generateMap(size, shape, null, 4).visualHexes, size, 4), false);
+      }
+    }
+    const small = generateHighPass(4, 4);
+    const large = generateHighPass(12, 4);
+    const reroll = generateHighPass(12, 4);
+    assert.ok(large.territories.length > small.territories.length * 3);
+    assert.notDeepEqual(
+      large.visualHexes.filter(h => h.blocked).map(h => h.id),
+      reroll.visualHexes.filter(h => h.blocked).map(h => h.id)
+    );
+    assert.ok(generateHighPass(12, 8).territories.length < large.territories.length);
+  } finally {
+    Math.random = () => .99;
+  }
+});
+
+test('combat cannot cross a blocked border and can attack through connected ports', () => {
+  const initialMapData = line(4, id => ({ owner: id === 0 ? 1 : 2, units: id === 0 ? 8 : 2 }));
+  initialMapData.routes = {
+    borders: [{ ids: [0, 1], kind: 'river' }],
+    sea: { ids: [0, 3], points: [] }
+  };
+  reset({ initialMapData, demoStartInCombat: true, demoRaces: ['human', 'human'] }, { autoplay: true });
+  act('handleTerritoryClick', 0);
+  assert.deepEqual(state().claimableIds, [3]);
+  assert.equal(attackWith(0, 1, [.9, .9, .9, .1]), null);
+  assert.equal(attackWith(0, 3, [.9, .9, .9, .1]).targetId, 3);
+  Math.random = () => .99;
+});
+
+test('HQ drops are limited to one call per cooldown and pay the territory holder at round end', () => {
+  Math.random = () => .99;
+  const initialMapData = line(4, id => ({
+    owner: id < 2 ? 1 : 2, units: id < 2 ? 50 : 2, isHeadquarters: id === 0
+  }));
+  reset({ initialMapData, supplyDrops: true, demoStartInCombat: true }, { autoplay: true });
+  act('pause');
+  act('callSupplyDrop');
+  assert.equal(state().supply.drops.length, 0);
+  act('resume');
+  act('callSupplyDrop');
+  act('callSupplyDrop');
+  assert.equal(state().supply.drops.length, 1);
+  assert.equal(state().supply.hqReady[1], 6);
+  const [drop] = state().supply.drops;
+  assert.deepEqual(drop, { territoryId: 2, dueRound: 2, armies: 5, commander: 1 });
+  act('nextPhase');
+  act('nextPhase');
+  advanceUntil(() => state().supply.round === 2);
+  assert.equal(state().supply.drops.length, 1);
+  deployAt(0);
+  act('nextPhase');
+  act('nextPhase');
+  advanceUntil(() => state().supply.round === 3);
+  assert.equal(state().supply.drops.length, 0);
+  assert.ok(state().combatLog.some(entry => entry.msg.includes('secured +5 armies at Territory 3')));
+});
+
+test('a captured drop goes to the new owner and an unowned or future drop does not pay early', async () => {
+  const { resolveSupplyDrops } = await import('../src/utils/supplyDrops.js');
+  const territories = [{ id: 0, owner: 2, units: 1 }, { id: 1, owner: 0, units: 0 }, { id: 2, owner: 1, units: 1 }];
+  const drops = [{ territoryId: 0, armies: 3, dueRound: 2 }, { territoryId: 1, armies: 3, dueRound: 2 },
+    { territoryId: 2, armies: 5, dueRound: 3 }];
+  const resolved = resolveSupplyDrops({ round: 2, drops }, territories);
+  assert.deepEqual(resolved.territories.map(t => t.units), [4, 0, 1]);
+  assert.deepEqual(resolved.deliveries.map(t => t.owner), [2]);
+  assert.deepEqual(resolved.drops, [drops[2]]);
+});
+
+test('separated layouts stay connected through redundant water routes without touching land in the channels', async () => {
+  const { territoryAdjacency } = await import('../src/utils/mapRoutes.js');
+  const bundled = await build({
+    entryPoints: ['src/utils/islandMap.js'], bundle: true, format: 'esm', platform: 'node', write: false
+  });
+  const { generateIslandMap } = await import('data:text/javascript;base64,' + Buffer.from(bundled.outputFiles[0].text).toString('base64'));
+  try {
+    for (const size of [4, 8, 12, 15]) {
+      for (let seed = 1; seed <= 5; seed++) {
+        Math.random = seededRandom(size * 100 + seed);
+        const map = generateIslandMap(size, seed + 3);
+        const { territories, visualHexes, routes, islandCount } = map;
+        const bare = territoryAdjacency(territories, visualHexes);
+        const linked = territoryAdjacency(territories, visualHexes, routes);
+        const visit = (start, graph) => {
+          const seen = new Set([start]);
+          for (const id of seen) for (const neighbor of graph[id]) seen.add(neighbor);
+          return seen;
+        };
+        const left = new Set(territories.map(t => t.id));
+        const islandByTerritory = new Map();
+        let island = 0;
+        for (const id of left) {
+          for (const member of visit(id, bare)) {
+            islandByTerritory.set(member, island);
+            left.delete(member);
+          }
+          island++;
+        }
+        assert.equal(island, islandCount);
+        assert.equal(visit(0, linked).size, territories.length);
+        const linksPerIsland = Array(islandCount).fill(0);
+        const keys = new Set(visualHexes.map(cell => cell.id));
+        assert.equal(keys.size, visualHexes.length);
+        for (const { ids: [a, b], points } of routes.seaLinks) {
+          assert.ok(linked[a].includes(b) && linked[b].includes(a));
+          assert.notEqual(islandByTerritory.get(a), islandByTerritory.get(b));
+          for (const id of [a, b]) linksPerIsland[islandByTerritory.get(id)]++;
+          assert.ok(points.length >= 3);
+          for (const { q, r } of points.slice(1, -1)) assert.ok(!keys.has([q, r, -q - r].join(',')));
+        }
+        assert.ok(linksPerIsland.every(count => count >= 2));
+      }
+    }
+  } finally {
+    Math.random = () => .99;
+  }
+});
+
+test('waterways have unclaimable water, an inland lake, and connected double-supply bridges', async () => {
+  const { territoryAdjacency } = await import('../src/utils/mapRoutes.js');
+  const { TERRAIN } = await import('../src/utils/terrain.js');
+  const bundled = await build({
+    stdin: {
+      contents: "export { generatePassMap } from './src/utils/passMap.js'; export { generateHexGrid } from './src/utils/mapGenerator.js';",
+      resolveDir: process.cwd()
+    },
+    bundle: true, format: 'esm', platform: 'node', write: false
+  });
+  const { generatePassMap, generateHexGrid } = await import(
+    'data:text/javascript;base64,' + Buffer.from(bundled.outputFiles[0].text).toString('base64')
+  );
+  try {
+    Math.random = seededRandom(112);
+    const { territories, visualHexes } = generatePassMap(generateHexGrid(12, 'HEXAGON'), 12, 4, false, 'mixed');
+    const water = visualHexes.filter(cell => cell.water);
+    assert.ok(water.length > 7 && water.every(cell => cell.territoryId === null && cell.blocked));
+    assert.ok(water.some(cell => cell.water === 'lake'));
+    assert.ok(water.some(cell => cell.water === 'river'));
+    const bridges = territories.filter(t => t.terrain === 'bridge');
+    assert.equal(bridges.length, 3);
+    assert.equal(TERRAIN.bridge.supply, 2);
+    const adjacency = territoryAdjacency(territories, visualHexes);
+    const reach = blocked => {
+      const seen = new Set([0]);
+      for (const id of seen) for (const neighbor of adjacency[id]) if (!blocked.includes(neighbor)) seen.add(neighbor);
+      return seen.size;
+    };
+    assert.equal(reach([]), territories.length);
+    assert.ok(reach(bridges.map(t => t.id)) < territories.length - bridges.length);
+
+    const observed = { rivers: false, wide: false, lakes: false };
+    for (const style of Object.keys(observed)) {
+      for (const size of [4, 8, 12, 15]) {
+        for (const shape of ['HEXAGON', 'RECTANGLE']) {
+          Math.random = seededRandom(size * 119 + style.length);
+          const map = generatePassMap(generateHexGrid(size, shape), size, 4, false, style);
+          const graph = territoryAdjacency(map.territories, map.visualHexes);
+          const seen = new Set([0]);
+          for (const id of seen) for (const neighbor of graph[id]) seen.add(neighbor);
+          assert.equal(seen.size, map.territories.length, style + ' ' + shape + ' ' + size);
+          assert.equal(new Set(map.visualHexes.map(cell => cell.id)).size, map.visualHexes.length);
+          const gates = map.territories.filter(t => t.terrain === 'bridge');
+          if (style === 'rivers') observed.rivers ||= gates.length > 3;
+          if (style === 'wide') observed.wide ||= gates.some(t => t.hexIds.length >= 3);
+          if (style === 'lakes') {
+            const lake = new Set(map.visualHexes.filter(h => h.water === 'lake').map(h => h.id));
+            const areas = [];
+            for (const id of lake) {
+              const basin = new Set([id]);
+              lake.delete(id);
+              for (const key of basin) {
+                const [q, r] = key.split(',').map(Number);
+                for (const [dq, dr] of [[1, 0], [1, -1], [0, -1], [-1, 0], [-1, 1], [0, 1]]) {
+                  const neighbor = [q + dq, r + dr, -q - r - dq - dr].join(',');
+                  if (lake.delete(neighbor)) basin.add(neighbor);
+                }
+              }
+              areas.push(basin.size);
+            }
+            observed.lakes ||= areas.length >= 2 && Math.max(...areas) >= 12 && new Set(areas).size >= 2;
+          }
+        }
+      }
+    }
+    assert.deepEqual(observed, { rivers: true, wide: true, lakes: true });
+  } finally {
+    Math.random = () => .99;
+  }
+});

@@ -1,97 +1,114 @@
-import React from 'react';
+﻿import React, { useEffect, useState } from 'react';
+import GameBoard from './GameBoard';
+import { useGameLogic } from '../hooks/useGameLogic';
+import { generateMap } from '../utils/mapGenerator';
+import { useAccount } from '../account/AccountContext';
+import { titleName } from '../account/catalog';
+import GoogleSignIn from './GoogleSignIn';
+import './front-end.css';
 
-const MainMenu = ({ onNavigate, user, userProfile, onLogin, onLogout }) => {
+const DEMO_CONFIG = {
+  botCount: 1,
+  demoStartInCombat: true,
+  demoRaces: ['human', 'infernal']
+};
+
+function createDemoBoard() {
+  const map = generateMap(5, 'IRREGULAR', null, 5);
+  const hexes = new Map(map.visualHexes.map(hex => [hex.id, hex]));
+  const distance = territory => territory.hexIds.reduce((sum, id) => {
+    const { q, r } = hexes.get(id);
+    return sum + q + r / 2;
+  }, 0) / territory.hexIds.length;
+  const ordered = map.territories.map(territory => ({ territory, x: distance(territory) }))
+    .sort((a, b) => a.x - b.x);
+  const front = Math.ceil(ordered.length / 2);
+  return {
+    ...map,
+    territories: ordered.map(({ territory }, index) => ({
+      ...territory,
+      owner: index < front ? 1 : 2,
+      units: index < front ? 8 + index % 5 : 3 + index % 4,
+      isHeadquarters: index === 0 || index === ordered.length - 1
+    }))
+  };
+}
+
+function DemoMatch({ onFinish }) {
+  const [config] = useState(() => ({
+    ...DEMO_CONFIG,
+    initialMapData: createDemoBoard()
+  }));
+  const [suspended, setSuspended] = useState(() => (
+    document.hidden || window.matchMedia('(prefers-reduced-motion: reduce)').matches
+  ));
+  const { gameState } = useGameLogic(config, { autoplay: true, suspendAutoplay: suspended });
+  const { gamePhase, lastCombatResult } = gameState;
+
+  useEffect(() => {
+    const motion = window.matchMedia('(prefers-reduced-motion: reduce)');
+    const sync = () => setSuspended(document.hidden || motion.matches);
+    motion.addEventListener('change', sync);
+    document.addEventListener('visibilitychange', sync);
+    return () => {
+      motion.removeEventListener('change', sync);
+      document.removeEventListener('visibilitychange', sync);
+    };
+  }, []);
+
+  useEffect(() => {
+    if (gamePhase !== 'GAME_OVER' || suspended) return;
+    const timer = window.setTimeout(onFinish, 3800);
+    return () => clearTimeout(timer);
+  }, [gamePhase, onFinish, suspended]);
+
   return (
-    <div className="flex flex-col items-center justify-center h-screen bg-gray-900 text-white relative overflow-hidden">
-        {/* User Info / Login - Only show for signed-in users */}
-        {user && (
-            <div className="absolute top-4 right-4 z-20">
-                <div className="flex flex-col items-end gap-2">
-                    <div className="flex items-center gap-4 bg-gray-800/80 p-2 rounded-lg border border-gray-700">
-                        <div className="flex items-center gap-2">
-                            {user.photoURL ? (
-                                <img src={user.photoURL} alt="User" className="w-8 h-8 rounded-full border border-blue-500" />
-                            ) : (
-                                <div className="w-8 h-8 rounded-full bg-blue-600 flex items-center justify-center text-xs font-bold">
-                                    {user.email ? user.email[0].toUpperCase() : 'U'}
-                                </div>
-                            )}
-                            <div className="flex flex-col">
-                                <span className="text-sm font-bold text-gray-300 max-w-[150px] truncate leading-none">
-                                    {user.displayName || user.email}
-                                </span>
-                                {userProfile && (
-                                    <span className="text-[10px] text-yellow-500 font-mono mt-1">
-                                        {userProfile.gold} Gold
-                                    </span>
-                                )}
-                            </div>
-                        </div>
-                        <button 
-                            onClick={onLogout} 
-                            className="text-xs text-red-400 hover:text-red-300 font-bold border border-red-900/50 bg-red-900/20 px-2 py-1 rounded hover:bg-red-900/40 transition-colors"
-                        >
-                            LOGOUT
-                        </button>
-                    </div>
-                </div>
-            </div>
-        )}
-
-        {/* Background Animation */}
-        <div className="absolute inset-0 z-0 opacity-20">
-            <div className="absolute top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 w-[800px] h-[800px] bg-blue-500 rounded-full blur-[100px] animate-pulse"></div>
-        </div>
-
-        <div className="z-10 text-center space-y-8">
-            <h1 className="text-6xl font-black tracking-tighter text-transparent bg-clip-text bg-gradient-to-r from-blue-400 to-purple-500 drop-shadow-2xl">
-                VORTEX WARS
-            </h1>
-            
-            <div className="flex flex-col gap-4 w-64 mx-auto">
-                <MenuButton onClick={() => onNavigate('MAP_SELECT')} color="blue">PLAY</MenuButton>
-                <MenuButton onClick={() => onNavigate('LOBBY')} color="purple">MULTIPLAYER</MenuButton>
-                {user && (
-                    <>
-                        <MenuButton onClick={() => onNavigate('MAP_EDITOR')} color="green">MAP EDITOR</MenuButton>
-                        <MenuButton onClick={() => onNavigate('PROFILE')} color="gray">PROFILE</MenuButton>
-                        <MenuButton onClick={() => onNavigate('SHOP')} color="yellow">SHOP</MenuButton>
-                        <MenuButton onClick={() => onNavigate('SETTINGS')} color="gray">SETTINGS</MenuButton>
-                    </>
-                )}
-            </div>
-        </div>
-        
-        {user && (
-            <footer className="absolute bottom-4 text-gray-600 text-xs">
-                v1.3.1
-            </footer>
-        )}
+    <div className="title-battle" aria-hidden="true">
+      <GameBoard decorative gameState={gameState} combatHighlight={lastCombatResult} />
     </div>
   );
-};
+}
 
-const MenuButton = ({ children, onClick, color }) => {
-    const colorClasses = {
-        blue: 'bg-blue-600 hover:bg-blue-500 border-blue-800 text-white shadow-[0_0_15px_rgba(37,99,235,0.5)]',
-        green: 'bg-emerald-600 hover:bg-emerald-500 border-emerald-800 text-white shadow-[0_0_15px_rgba(16,185,129,0.5)]',
-        yellow: 'bg-yellow-600 hover:bg-yellow-500 border-yellow-800 text-white shadow-[0_0_15px_rgba(202,138,4,0.5)]',
-        purple: 'bg-purple-600 hover:bg-purple-500 border-purple-800 text-white shadow-[0_0_15px_rgba(147,51,234,0.5)]',
-        gray: 'bg-gray-700 hover:bg-gray-600 border-gray-900 text-gray-200'
-    };
-
-    return (
-        <button 
-            onClick={onClick}
-            className={`
-                py-3 px-6 rounded-lg font-bold tracking-widest text-lg
-                border-b-4 active:border-b-0 active:translate-y-1 transition-all duration-150
-                ${colorClasses[color] || colorClasses.gray}
-            `}
-        >
-            {children}
-        </button>
-    );
-};
-
-export default MainMenu;
+export default function MainMenu({ onNavigate }) {
+  const [match, setMatch] = useState(0);
+  const { account, signIn, signOut } = useAccount();
+  return (
+    <main className="front-shell title-screen">
+      <DemoMatch key={match} onFinish={() => setMatch(number => number + 1)} />
+      <div className="title-content">
+        <h1>Vortex <span>Wars</span></h1>
+        <p>Claim territory, build your armies, and hold the line.</p>
+        {account && (
+          <p className="account-line">
+            {account.picture && <img src={account.picture} alt="" />}
+            <span>{account.name} · {titleName(account.equipped.title)}</span>
+            <span className="gold-pill"><i />{account.gold} gold</span>
+          </p>
+        )}
+        <nav aria-label="Main menu">
+          {account ? (
+            <>
+              <button className="front-button front-primary title-play" onClick={() => onNavigate('MAP_SELECT')}>
+                Play Skirmish <span aria-hidden="true">↗</span>
+              </button>
+              <button className="front-button" onClick={() => onNavigate('STORE')}>Store</button>
+              <button className="front-button" onClick={() => onNavigate('BACKPACK')}>Backpack</button>
+            </>
+          ) : (
+            <>
+              <div className="title-play"><GoogleSignIn onCredential={signIn} /></div>
+              <button className="front-button front-primary title-play" onClick={() => signIn({
+                id: 'guest',
+                provider: 'guest',
+                name: 'Guest'
+              })}>Continue as guest</button>
+            </>
+          )}
+          <button className="front-button" onClick={() => onNavigate('MAP_EDITOR')}>Map Workshop</button>
+          <button className="front-button title-settings" onClick={() => onNavigate('SETTINGS')}>Settings</button>
+          {account && <button className="front-button title-settings" onClick={signOut}>Sign out</button>}
+        </nav>
+      </div>
+    </main>
+  );
+}
