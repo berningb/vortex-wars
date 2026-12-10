@@ -268,7 +268,7 @@ function Skirmish({ gameConfig, onLeave, onRematch, matchNumber }) {
                   {inspectedTerrain && (
                     <div className="terrain-inspector">
                       <strong>{inspectedTerrain.label} · {inspected.owner > 0 ? playerName(inspected.owner) : 'Neutral'}</strong>
-                      <p className="match-muted">{inspectedTerrain.description}</p>
+                      <p className="match-muted">{inspected.crossingWidth && ("Crossing width: " + inspected.crossingWidth + (inspected.crossingWidth === 1 ? " hex. " : " hexes. "))}{inspectedTerrain.description}</p>
                     </div>
                   )}
                   {humanTurn && !isSetup && turnSubPhase === 'ATTACK' && selected?.terrain === 'forest' && inspected !== selected && (

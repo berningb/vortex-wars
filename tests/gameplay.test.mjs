@@ -750,7 +750,7 @@ test('waterways have unclaimable water, an inland lake, and connected double-sup
     assert.equal(reach([]), territories.length);
     assert.ok(reach(bridges.map(t => t.id)) < territories.length - bridges.length);
 
-    const observed = { rivers: false, wide: false, lakes: false };
+    const observed = { rivers: false, wide: false, lakes: false, variableCrossings: false, twoTileRiver: false };
     for (const style of Object.keys(observed)) {
       for (const size of [4, 8, 12, 15]) {
         for (const shape of ['HEXAGON', 'RECTANGLE']) {
@@ -762,6 +762,9 @@ test('waterways have unclaimable water, an inland lake, and connected double-sup
           assert.equal(seen.size, map.territories.length, style + ' ' + shape + ' ' + size);
           assert.equal(new Set(map.visualHexes.map(cell => cell.id)).size, map.visualHexes.length);
           const gates = map.territories.filter(t => t.terrain === 'bridge');
+          const crossingWidths = new Set(gates.map(t => t.crossingWidth));
+          observed.variableCrossings ||= [1, 2, 3].every(width => crossingWidths.has(width));
+          observed.twoTileRiver ||= style !== 'wide' && gates.some(t => t.hexIds.length >= t.crossingWidth * 2);
           if (style === 'rivers') observed.rivers ||= gates.length > 3;
           if (style === 'wide') observed.wide ||= gates.some(t => t.hexIds.length >= 3);
           if (style === 'lakes') {
@@ -784,7 +787,7 @@ test('waterways have unclaimable water, an inland lake, and connected double-sup
         }
       }
     }
-    assert.deepEqual(observed, { rivers: true, wide: true, lakes: true });
+    assert.deepEqual(observed, { rivers: true, wide: true, lakes: true, variableCrossings: true, twoTileRiver: true });
   } finally {
     Math.random = () => .99;
   }

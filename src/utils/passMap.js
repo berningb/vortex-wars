@@ -53,19 +53,58 @@ function findWall(grid, gateCount, protectedIds = new Set()) {
   return candidates.length ? pick(candidates) : null;
 }
 
-function widen(cut, widths, protectedIds = new Set()) {
+function widen(cut, widths, protectedIds = new Set(), vary = false) {
   const { axis, along, line, gates } = cut;
   const [before, after] = widths;
-  const lower = cut.lower.filter(cell => cell[axis] < line - before);
-  const upper = cut.upper.filter(cell => cell[axis] > line + after);
+  const grid = [...cut.lower, ...cut.wall, ...cut.upper];
+  const shore = Math.min(...grid.map(cell => cell[along]));
+  const limits = cell => {
+    const stretch = Math.floor((cell[along] - shore) / 3) % 4;
+    return vary ? [before + Number(stretch === 1), after - Number(after > 1 && stretch === 3)] : widths;
+  };
+  const lower = cut.lower.filter(cell => cell[axis] < line - limits(cell)[0]);
+  const upper = cut.upper.filter(cell => cell[axis] > line + limits(cell)[1]);
   const lowerIds = connectedBank(lower);
   const upperIds = connectedBank(upper);
   if (!lowerIds || !upperIds) return cut;
-  const wall = [...cut.lower, ...cut.wall, ...cut.upper].filter(cell => Math.abs(cell[axis] - line) <= (cell[axis] < line ? before : after));
+  const wall = grid.filter(cell => {
+    const [left, right] = limits(cell);
+    return cell[axis] >= line - left && cell[axis] <= line + right;
+  });
   if (wall.some(cell => protectedIds.has(cell.id))) return cut;
-  const crossings = gates.map(gate => wall.filter(cell => cell[along] === gate[along]));
-  if (crossings.some(cells => cells.length !== before + after + 1 || !connectedCrossing(cells, lowerIds, upperIds))) return cut;
+  const crossings = gates.map(gate => {
+    const [left, right] = limits(gate);
+    return wall.filter(cell => cell[along] === gate[along] && cell[axis] >= line - left && cell[axis] <= line + right);
+  });
+  if (crossings.some(cells => !cells.length || !connectedCrossing(cells, lowerIds, upperIds))) return cut;
   return { ...cut, lower, upper, wall, crossings };
+}
+
+function shapeCrossings(cut) {
+  const { along, gates, wall } = cut;
+  const lowerIds = new Set(cut.lower.map(cell => cell.id));
+  const upperIds = new Set(cut.upper.map(cell => cell.id));
+  const crossings = crossingsOf(cut);
+  const order = gates.map((_, index) => index);
+  const widest = pick(order);
+  const priority = [widest, ...order.filter(index => index !== widest)];
+  const columns = gates.map(cell => [cell[along]]);
+  for (const [rank, index] of priority.entries()) {
+    const target = 3 - rank;
+    while (columns[index].length < target) {
+      const ends = [Math.min(...columns[index]) - 1, Math.max(...columns[index]) + 1];
+      const options = ends.filter(column => columns.every((occupied, other) =>
+        index === other || occupied.every(used => Math.abs(used - column) >= 2)))
+        .map(column => ({ column, lane: wall.filter(cell => cell[along] === column) }))
+        .filter(({ lane }) => lane.length && connectedCrossing(lane, lowerIds, upperIds)
+          && lane.some(cell => neighbors(cell).some(id => crossings[index].some(other => other.id === id))));
+      if (!options.length) break;
+      const { column, lane } = pick(options);
+      columns[index].push(column);
+      crossings[index] = [...crossings[index], ...lane];
+    }
+  }
+  return { ...cut, crossings, widths: columns.map(lanes => lanes.length) };
 }
 
 function connectedCrossing(cells, lower, upper) {
@@ -109,10 +148,9 @@ export function generatePassMap(grid, size, territorySize, highPass = false, wat
     || (!highPass && findWall(grid, 2))
     || findWall(generateHexGrid(size, 'HEXAGON'), 3);
 
-  if (waterStyle === 'wide') {
-    const broad = widen(first, size >= 10 ? [1, 2] : [1, 1]);
-    first = broad.crossings ? broad : widen(first, [1, 0]);
-  }
+  const shoreWidths = waterStyle === 'wide' ? [1, 2] : [0, 1];
+  const shaped = widen(first, shoreWidths, new Set(), true);
+  first = shapeCrossings(shaped.crossings ? shaped : widen(first, [0, 1]));
   let banks = [first.lower, first.upper].sort((a, b) => b.length - a.length);
   const cuts = [first];
   const protectedIds = approachesOf(first);
@@ -121,7 +159,7 @@ export function generatePassMap(grid, size, territorySize, highPass = false, wat
     for (const [index, bank] of banks.entries()) {
       const second = findWall(bank, 2, protectedIds);
       if (!second) continue;
-      const tributary = size >= 9 && Math.random() < .6 ? widen(second, [0, 1], protectedIds) : second;
+      const tributary = shapeCrossings(widen(second, [0, 1], protectedIds, size >= 9));
       cuts.push(tributary);
       banks.splice(index, 1, tributary.lower, tributary.upper);
       for (const id of approachesOf(tributary)) protectedIds.add(id);
@@ -159,7 +197,7 @@ export function generatePassMap(grid, size, territorySize, highPass = false, wat
       const id = territories.length;
       const hexIds = cells.map(cell => cell.id);
       hexIds.forEach(hexId => crossingIds.add(hexId));
-      territories.push({ id, hexIds, owner: 0, units: 0,
+      territories.push({ id, hexIds, owner: 0, units: 0, crossingWidth: cut.widths[index],
         ...(highPass ? { name: names[index], isCommandPost: true } : waterStyle ? { name: 'Bridge ' + bridge++ } : {}) });
       visualHexes.push(...cells.map(cell => ({ ...cell, territoryId: id })));
       terrainOverrides.set(id, waterStyle ? 'bridge' : highPass ? 'hills' : index === 1 ? 'plains' : 'badlands');

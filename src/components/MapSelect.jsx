@@ -172,7 +172,7 @@ export default function MapSelect({ onStartGame, onBack }) {
               {!scenarioMap && <>
                 <Options label="Layout" value={layout} onChange={value => change('layout', value)}
                   choices={[[ 'continuous', 'Continuous' ], [ 'chokepoints', 'Chokepoints' ], [ 'separated', 'Separated' ], [ 'waterways', 'Waterways' ]]} />
-                {layout === 'chokepoints' && <p className="setup-rule-note">Water divides the land, leaving a few narrow crossings.</p>}
+                {layout === 'chokepoints' && <p className="setup-rule-note">Rivers widen and narrow. Crossings can be one, two, or three hexes across.</p>}
                 {separated && <p className="setup-rule-note">Fight for a central island or move between outer islands using the marked sea lanes.</p>}
                 {waterways && <>
                   <Options label="Water layout" value={waterStyle} onChange={value => change('waterStyle', value)}
