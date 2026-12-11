@@ -18,10 +18,10 @@ import './front-end.css';
 
 const DEFAULT_CONFIG = {
   raisedBoard: true,
-  mapSize: 12,
-  terrain: false,
-  layout: 'continuous',
-  waterStyle: 'mixed',
+  mapSize: 9,
+  terrain: true,
+  layout: 'waterways',
+  waterStyle: 'rivers',
   mapShape: 'IRREGULAR',
   playerColor: 1,
   botCount: 3,
@@ -107,7 +107,7 @@ export default function MapSelect({ onStartGame }) {
             </div>
             <div className="setup-options">
               <button className="front-button" aria-pressed={config.raisedBoard}
-                onClick={() => change('raisedBoard', !config.raisedBoard)}>Raised</button>
+                onClick={() => change('raisedBoard', !config.raisedBoard)}>{config.raisedBoard ? "Isometric" : "Top down"}</button>
               <button className="front-button" onClick={() => regenerate(count => count + 1)}>Reroll map</button>
             </div>
           </div>
@@ -183,7 +183,7 @@ export default function MapSelect({ onStartGame }) {
                 {waterways && <>
                   <Options label="Water layout" value={waterStyle} onChange={value => change('waterStyle', value)}
                     choices={[[ 'mixed', 'Mixed' ], [ 'rivers', 'River network' ], [ 'wide', 'Wide rivers' ], [ 'lakes', 'Lake district' ]]} />
-                  <p className="setup-rule-note">Bridges grant double reinforcement supply. Smaller maps may have room for fewer waterways.</p>
+                  <p className="setup-rule-note">River passes connect neighboring territories directly. Cross them like any shared border.</p>
                 </>}
                 <label className="setup-check">
                   <input type="checkbox" checked={hasTerrain} disabled={layout === 'chokepoints' || waterways} onChange={event => change('terrain', event.target.checked)} />

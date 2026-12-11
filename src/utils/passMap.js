@@ -190,17 +190,38 @@ export function generatePassMap(grid, size, territorySize, highPass = false, wat
 
   const terrainOverrides = new Map();
   const names = ['Side Pass', 'The High Pass', 'Outer Pass'];
-  let bridge = 1;
+  const bankByCell = new Map(visualHexes.map(h => [h.id,h.territoryId]));
+  let passId = 0;
   for (const cut of cuts) {
     const crossingIds = new Set();
     crossingsOf(cut).forEach((cells, index) => {
       const id = territories.length;
       const hexIds = cells.map(cell => cell.id);
       hexIds.forEach(hexId => crossingIds.add(hexId));
+      if (waterStyle) {
+        // Grow both banks into the ford. Every assigned hex touches its territory.
+        const pending = new Map(cells.map(h => [h.id,h]));
+        while (pending.size) {
+          const layer = [];
+          for (const cell of pending.values()) {
+            const bank = neighbors(cell).map(key => bankByCell.get(key)).find(value => value != null);
+            if (bank != null) layer.push({ ...cell, territoryId: bank, passId, crossingWidth: cut.widths[index] });
+          }
+          if (!layer.length) throw new Error('Disconnected waterway pass');
+          for (const h of layer) {
+            pending.delete(h.id);
+            bankByCell.set(h.id,h.territoryId);
+            territories[h.territoryId].hexIds.push(h.id);
+            visualHexes.push(h);
+          }
+        }
+        passId++;
+        return;
+      }
       territories.push({ id, hexIds, owner: 0, units: 0, crossingWidth: cut.widths[index],
-        ...(highPass ? { name: names[index], isCommandPost: true } : waterStyle ? { name: 'Bridge ' + bridge++ } : {}) });
+        ...(highPass ? { name: names[index], isCommandPost: true } : {}) });
       visualHexes.push(...cells.map(cell => ({ ...cell, territoryId: id })));
-      terrainOverrides.set(id, waterStyle ? 'bridge' : highPass ? 'hills' : index === 1 ? 'plains' : 'badlands');
+      terrainOverrides.set(id, highPass ? 'hills' : index === 1 ? 'plains' : 'badlands');
     });
     visualHexes.push(...cut.wall.filter(cell => !crossingIds.has(cell.id)).map(cell => ({
       ...cell, territoryId: null, blocked: true, water: 'river'
@@ -208,6 +229,19 @@ export function generatePassMap(grid, size, territorySize, highPass = false, wat
   }
 
   const map = addTerrain({ territories, visualHexes });
+  // Keep the river banks open, with distinct pockets of woodland and high ground.
+  if (waterStyle === 'rivers') {
+    const land = map.territories.filter(t => !terrainOverrides.has(t.id));
+    const remaining = new Set(land);
+    for (const [kind, share] of [['forest', .22], ['hills', .12], ['farmland', .05], ['marsh', .04]]) {
+      const candidates = [...remaining].sort((a,b) => Number(b.terrain === kind) - Number(a.terrain === kind));
+      for (const t of candidates.slice(0, Math.round(land.length * share))) {
+        terrainOverrides.set(t.id, kind);
+        remaining.delete(t);
+      }
+    }
+    for (const t of remaining) terrainOverrides.set(t.id, 'plains');
+  }
   return {
     territories: map.territories.map(t => terrainOverrides.has(t.id) ? { ...t, terrain: terrainOverrides.get(t.id) } : t),
     visualHexes: map.visualHexes.map(h => terrainOverrides.has(h.territoryId)
