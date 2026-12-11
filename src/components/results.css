@@ -1,0 +1,37 @@
+.results-shade, .victory-fireworks { position: fixed; inset: 0; width: 100%; height: 100%; pointer-events: none; z-index: 1000; }
+.results-shade { background: #010611bb; backdrop-filter: blur(3px); }
+.results-panel::backdrop { background: transparent; }
+.results-panel {
+  width: min(790px, 92vw);
+  max-height: 92dvh;
+  margin: auto;
+  padding: clamp(16px, 3vw, 32px);
+  border: 1px solid #ddb364aa;
+  border-radius: 22px;
+  box-shadow: 0 16px 64px #000a, inset 0 1px 22px #78b6ff0d;
+  background: linear-gradient(120deg,#0b1a30eb,#040c19f5 67%,#121028e8), url('/vortex-menu.png') center/cover;
+  color: #fff6e5;
+  color-scheme: dark;
+}
+.results-panel header, .results-panel footer { display: flex; gap: 14px; align-items: center; flex-wrap: wrap; }
+.results-panel header > div { flex: 1; }
+.results-panel strong { color: #ffda83; }
+.results-panel h1 { font: 900 clamp(36px,5vw,56px)/1.12 system-ui; letter-spacing: -.05em; }
+.results-panel .race-mascot { --mascot-size: clamp(60px,10vw,108px); }
+.results-gold { font-size: 21px; }
+.results-table { overflow-x: auto; margin: 24px 0 12px; }
+.results-panel table { width: 100%; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.results-panel :is(th,td) { padding: 12px 8px; text-align: center; border-bottom: 1px solid #96b6d83d; }
+.results-panel th:first-child { text-align: left; }
+.results-panel thead { font-size: 13px; color: #bdd1ea; }
+.results-panel [data-winner=true] { background: #ffbd4017; color: #ffda83; font-weight: 750; }
+.results-note { font-size: 13px; color: #b4c5da; }
+.results-panel footer { margin-top: 24px; gap: 8px; }
+.results-panel button { background: #0e2035; border: 1px solid #556d8a; padding: 10px 16px; border-radius: 9px; font-weight: 750; }
+.results-panel button:hover { border-color: #ffda83; filter: brightness(1.12); }
+.results-panel .results-end { margin-left: auto; background: linear-gradient(165deg,#ffda81,#e5a340); border-color: #ffe696; color: #07101c; }
+@media (max-width: 600px) {
+  .results-panel .results-gold { width: 100%; font-size: 16px; }
+  .results-panel button { flex: 1 0 auto; padding: 9px 10px; }
+  .results-panel th:first-child { position: sticky; left: 0; background: #0c1c31; }
+}
