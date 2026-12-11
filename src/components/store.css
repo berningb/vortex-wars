@@ -14,7 +14,7 @@
 .store-profile { position: relative; justify-self: end; min-width: 0; min-height: 34px; color: var(--front-muted); }
 .store-profile summary { display: flex; align-items: center; gap: 8px; padding: 6px 0 6px 8px; cursor: pointer; }
 .store-profile summary::after { content: "▾"; color: var(--front-gold); }
-.store-profile summary img { width: 24px; height: 24px; border-radius: 50%; object-fit: cover; }
+.store-profile summary :is(img,.player-avatar) { width: 24px; height: 24px; border-radius: 50%; object-fit: cover; }
 .store-profile-body {
   position: absolute;
   z-index: 5;
@@ -126,3 +126,6 @@
   .store-card-art { height: 94px; }
 }
 .store-hq-preview { position: absolute; z-index: 2; top: 10px; right: 10px; background: #10191e; border: 1px solid currentColor; border-radius: 7px; padding: 5px 9px; font-weight: 750; pointer-events: none; }
+.player-avatar {display:block;aspect-ratio:1;object-fit:cover;border-radius:50%}
+.store-card-art .player-avatar,.store-live-preview>.player-avatar {height:86%;width:auto;margin:auto;border:2px solid #ffcf76}
+.store-live-preview>.player-avatar {position:relative;top:7%}

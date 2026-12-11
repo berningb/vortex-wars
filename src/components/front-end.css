@@ -265,7 +265,7 @@
 .vortex-login { display: grid; gap: 12px; max-width: 94vw; }
 .vortex-login .vortex-play { width: 100%; min-width: min(300px, 90vw); font-size: clamp(20px, 1.9vw, 36px); }
 .vortex-menu footer { gap: 1.2vw; padding: 3.5vh 2.5vw; font-size: clamp(14px, 1.25vw, 28px); color: #c5cbd6; }
-.vortex-menu footer img { width: clamp(48px, 5.7vw, 105px); aspect-ratio: 1; object-fit: cover; border: 3px solid #ffd079; border-radius: 50%; background: #081527; }
+.vortex-menu footer :is(img,.player-avatar) { width: clamp(48px, 5.7vw, 105px); aspect-ratio: 1; object-fit: cover; border: 3px solid #ffd079; border-radius: 50%; background: #081527; }
 .vortex-menu footer strong { display: block; color: #fff6e5; font-size: 1.5em; overflow-wrap: anywhere; }
 .vortex-menu footer button { margin-left: auto; color: #fff6e5; white-space: nowrap; padding-right: 0; }
 .vortex-menu footer .gold-pill { margin-left: 1em; padding-left: 1em; border-left: 1px solid #fff5; }

@@ -1,3 +1,4 @@
+import PlayerAvatar from './PlayerAvatar';
 import React, { useState } from 'react';
 import { useAccount } from '../account/AccountContext';
 import { titleName } from '../account/catalog';
@@ -30,7 +31,7 @@ export default function ProfileSettings() {
       {account ? (
         <div className="profile-layout">
           <div className="profile-identity">
-            <img src={account.picture || '/races/specter.png'} alt="" />
+            <PlayerAvatar account={account} />
             <div><strong>{account.name}</strong>{titleName(account.equipped.title)}</div>
           </div>
           <form className="training-name-form" onSubmit={save}>

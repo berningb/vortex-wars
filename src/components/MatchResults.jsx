@@ -70,7 +70,7 @@ export default function MatchResults({ state, stage, training, reward, open, onC
       <dialog className="results-panel" ref={dialog} aria-labelledby="results-title"
         onCancel={event => { event.preventDefault(); onClose(); }}>
         <header>
-          <RaceMascot raceId={playerProfiles[humanPlayerId].race.id} animated />
+          <RaceMascot raceId={playerProfiles[humanPlayerId].race.portraitId || playerProfiles[humanPlayerId].race.id} animated />
           <div>
             <strong>{stage ? stage.name + ' · Level ' + (stage.index + 1) : training ? 'Guided practice' : 'Skirmish'} · {duration} · {finalStats[humanPlayerId].turns} turns</strong>
             <h1 id="results-title">{won ? 'Victory' : winner ? 'Defeat' : 'Draw'}</h1>

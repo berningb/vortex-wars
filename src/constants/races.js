@@ -178,3 +178,12 @@ export const RACES = [
     attributes: { attack: 3, defense: 3, growth: 4, mobility: 3, opening: 2 }
   }
 ];
+
+for (const [id, name, startingArmies, bonusName, bonusDesc] of [
+  ['admiral', 'Admiral', 15, 'Home Guard', 'Deploy 15 armies. On turn one, add 3 to your HQ or strongest holding.'],
+  ['veteran', 'Veteran', 16, 'First Response', 'Deploy 16 armies. On turn one, add 2 to your weakest border or weakest holding.'],
+  ['pilot', 'Pilot', 15, 'Air Bridge', 'Deploy 15 armies. On turn one, add 1 to each of your three weakest holdings.']
+]) {
+  RACES.push({ ...RACES[0], id, name, baseRace: 'human', startingArmies, bonusName, bonusDesc,
+    summary: 'Human variant with a different opening deployment.', drawback: 'Part of your militia deploys automatically on turn one.' });
+}

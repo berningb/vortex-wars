@@ -1,4 +1,4 @@
-export const FREE_RACES = ['human', 'celestial', 'swarm', 'cyborg', 'vanguard'];
+export const FREE_RACES = ['admiral', 'veteran', 'pilot', 'human', 'celestial', 'swarm', 'cyborg', 'vanguard'];
 
 export const TITLES = [
   { id: 'title-recruit', name: 'Recruit', price: 0, description: 'The title every commander starts with.' },
@@ -56,3 +56,11 @@ export function titleName(id) {
 export function racePrice(raceId) {
   return RACE_PRICES[raceId] || 0;
 }
+
+export const AVATARS = [
+  { id: 'default', name: 'Profile', price: 0, description: 'Use your original profile picture.' },
+  ...['Phoenix', 'Frost Wolf', 'Night Owl', 'Jade Dragon', 'Neon Cat', 'Sun Panther'].map((name,i) => ({
+    id: 'avatar-' + (i+3), cell: i+3, name, price: 60 + 20 * (i % 3),
+    description: 'Commander portrait for your profile and match roster. Cosmetic only.'
+  }))
+];

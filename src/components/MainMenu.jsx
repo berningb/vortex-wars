@@ -1,3 +1,4 @@
+import PlayerAvatar from './PlayerAvatar';
 import React from 'react';
 import VortexScene from './FloatingTiles';
 import HexTitle from './HexTitle';
@@ -55,7 +56,7 @@ export default function MainMenu({ view: current, onNavigate, children }) {
           </div>
           {account && (
             <footer>
-              <img src={account.picture || '/races/specter.png'} alt="" />
+              <PlayerAvatar account={account} />
               <div>
                 <strong>{account.name}</strong>
                 {titleName(account.equipped.title)}

@@ -16,6 +16,7 @@ const emptyOwned = () => ({
   shapes: SHAPES.filter(item => item.price === 0).map(item => item.id),
   backgrounds: BACKGROUNDS.filter(item => item.price === 0).map(item => item.id),
   races: [...FREE_RACES],
+  avatars: ["default"],
   hqAbilities: HQ_ABILITIES.filter(item => item.price === 0).map(item => item.id),
   territories: TERRITORY_SKINS.filter(item => item.price === 0).map(item => item.id)
 });
@@ -37,6 +38,7 @@ function createProfile(identity) {
       shape: 'shape-circle',
       background: 'bg-standard',
       territory: 'territory-default',
+      avatar: "default",
       hqAbility: HQ_AIRDROP
     }
   };
@@ -49,6 +51,7 @@ function normalize(profile) {
     shapes: [...new Set([...(profile.owned?.shapes || []), ...fresh.shapes])],
     backgrounds: [...new Set([...(profile.owned?.backgrounds || []), ...fresh.backgrounds])],
     races: [...new Set([...(profile.owned?.races || []), ...fresh.races])],
+    avatars: [...new Set(["default", ...(profile.owned?.avatars || [])])],
     hqAbilities: [...new Set([...(profile.owned?.hqAbilities || []), ...fresh.hqAbilities])],
     territories: [...new Set([...(profile.owned?.territories || []), ...fresh.territories])]
   };
@@ -61,6 +64,7 @@ function normalize(profile) {
     shape: keep(owned.shapes, SHAPES, profile.equipped?.shape, 'shape-circle'),
     background: keep(owned.backgrounds, BACKGROUNDS, profile.equipped?.background, 'bg-standard'),
     territory: keep(owned.territories, TERRITORY_SKINS, profile.equipped?.territory, 'territory-default'),
+    avatar: owned.avatars.includes(profile.equipped?.avatar) ? profile.equipped.avatar : "default",
     hqAbility: owned.hqAbilities.includes(profile.equipped?.hqAbility) ? profile.equipped.hqAbility : HQ_AIRDROP
   };
   return {
@@ -174,6 +178,7 @@ export function AccountProvider({ children }) {
       if (item.slot === 'shapes') equipped.shape = item.id;
       if (item.slot === 'backgrounds') equipped.background = item.id;
       if (item.slot === 'territories') equipped.territory = item.id;
+      if (item.slot === 'avatars') equipped.avatar = item.id;
       if (item.slot === 'hqAbilities') equipped.hqAbility = item.id;
       return { ...profile, gold: profile.gold - item.price, owned, equipped };
     });
@@ -182,12 +187,13 @@ export function AccountProvider({ children }) {
 
   const equip = useCallback((item) => {
     update(profile => {
-      if ((item.slot === 'hqAbilities' || !profile.unlockAll) && !profile.owned[item.slot]?.includes(item.id)) return profile;
+      if ((item.slot === 'hqAbilities' || item.slot === 'avatars' || !profile.unlockAll) && !profile.owned[item.slot]?.includes(item.id)) return profile;
       const equipped = { ...profile.equipped };
       if (item.slot === 'titles') equipped.title = item.id;
       if (item.slot === 'shapes') equipped.shape = item.id;
       if (item.slot === 'backgrounds') equipped.background = item.id;
       if (item.slot === 'territories') equipped.territory = item.id;
+      if (item.slot === 'avatars') equipped.avatar = item.id;
       if (item.slot === 'hqAbilities') equipped.hqAbility = item.id;
       return { ...profile, equipped };
     });
