@@ -111,7 +111,9 @@ export function AccountProvider({ children }) {
 
   useEffect(() => {
     const accounts = readAccounts();
-    const session = localStorage.getItem(SESSION_KEY);
+    let session;
+    try { session = localStorage.getItem(SESSION_KEY); }
+    catch { /* The login screen can still explain blocked storage. */ }
     if (session && accounts[session]) setAccount(normalize(accounts[session]));
     setReady(true);
   }, []);

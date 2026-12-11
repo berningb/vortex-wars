@@ -74,7 +74,7 @@ function AppShell() {
   };
 
   return (
-    <div className="font-sans antialiased h-screen w-screen overflow-hidden bg-gray-950">
+    <div className="font-sans antialiased game-viewport h-screen w-screen overflow-hidden bg-gray-950">
       {renderView()}
     </div>
   );

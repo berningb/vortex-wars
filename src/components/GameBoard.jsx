@@ -1,3 +1,4 @@
+import useBoardTouch from './useBoardTouch';
 import { terrainRender } from '../utils/terrainModels';
 import React, { useId, useMemo, useRef, useEffect, useState } from 'react';
 import { HexGrid, Layout, Hexagon, Text } from 'react-hexgrid';
@@ -390,7 +391,10 @@ const GameBoard = ({ gameState, onHexClick, onInspectTerritory, onTerritoryMenu,
     setZoom(newZoom);
   };
 
+  const touch = useBoardTouch({ zoom, pan, pitch, hexSize, tabletop, baseViewBox, setZoom, setPan, onTerritoryMenu });
   const startPan = (event) => {
+    if (event.pointerType === 'touch') return touch.down(event);
+    touch.reset();
     if ((event.button !== 1 && event.button !== 2) || drag.current) return;
     event.preventDefault();
     event.currentTarget.setPointerCapture(event.pointerId);
@@ -402,6 +406,7 @@ const GameBoard = ({ gameState, onHexClick, onInspectTerritory, onTerritoryMenu,
   };
 
   const movePan = (event) => {
+    if (event.pointerType === 'touch') return touch.move(event);
     const start = drag.current;
     if (start?.id !== event.pointerId || !baseViewBox) return;
     if (!start.moved && Math.hypot(event.clientX - start.x, event.clientY - start.y) < 5) return;
@@ -416,6 +421,7 @@ const GameBoard = ({ gameState, onHexClick, onInspectTerritory, onTerritoryMenu,
   };
 
   const endPan = (event) => {
+    if (event.pointerType === 'touch') return touch.end(event);
     const start = drag.current;
     if (start?.id !== event.pointerId) return;
     drag.current = null;
@@ -450,6 +456,8 @@ const GameBoard = ({ gameState, onHexClick, onInspectTerritory, onTerritoryMenu,
         ref={containerRef} 
         className={'w-full h-full flex justify-center items-center overflow-hidden game-board-preview relative group' +
           (isDragging ? ' is-panning' : '')}
+        style={decorative ? undefined : { touchAction:'none', WebkitTouchCallout:'none', userSelect:'none' }}
+        onClickCapture={decorative ? undefined : touch.captureClick}
         onWheel={decorative ? undefined : handleWheel}
         onContextMenu={decorative ? undefined : event => event.preventDefault()}
         onPointerDown={decorative ? undefined : startPan}

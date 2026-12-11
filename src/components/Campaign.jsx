@@ -9,7 +9,7 @@ import './campaign.css';
 const hex = HEX_POINTS.join(' ');
 
 function WorldMap({ cleared, selected, select }) {
-  const [zoom, setZoom] = useState(false);
+  const [zoom, setZoom] = useState(() => window.matchMedia('(max-width: 680px)').matches);
   const viewport = useRef(null);
   const active = STAGES[selected];
   const [hover, setHover] = useState(null);

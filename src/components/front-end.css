@@ -297,3 +297,16 @@
 .setup-terrain-key { flex-wrap: wrap; justify-content: center; }
 .route-key-mark { min-width: 1em; text-align: center; }
 .setup-race .race-mascot { --mascot-size: 64px; }
+.auth-browser-help,.vortex-login .title-auth-note {
+  max-width:min(310px,88vw);
+  justify-self:center;
+  color:#f2f5fb;
+  background:#050e20ed;
+  padding:8px 12px;
+  border-radius:8px;
+  font-size:13px;
+  line-height:1.45;
+  overflow-wrap:anywhere;
+}
+.auth-browser-help button {display:block;margin:auto;color:#ffcf74;padding:6px;text-decoration:underline}
+.auth-browser-help [role=status] {user-select:text;-webkit-user-select:text}

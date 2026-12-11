@@ -182,7 +182,7 @@ export function practiceLesson(state, started, postSeen = true) {
   };
   if (state.gamePhase === 'SETUP_HQ') return {
     step: 2, title: 'Set up headquarters', target: campId,
-    text: 'Right-click ' + camp.name + ' and choose Set HQ. With two armies there, it can roll two defense dice.'
+    text: 'Hold or right-click ' + camp.name + ' and choose Set HQ. With two armies there, it can roll two defense dice.'
   };
   if (state.gamePhase === 'SETUP_DISTRIBUTION') return {
     step: 2, title: 'Build up your garrison', target: campId,
@@ -190,7 +190,7 @@ export function practiceLesson(state, started, postSeen = true) {
   };
   if (state.turnSubPhase === 'REINFORCE' && woods && !woods.upgrade) return {
     step: 3, title: 'Upgrade the woods', highlight: woodsId, action: 'practice-upgrade',
-    text: 'Right-click the highlighted woods and choose a Depot for troops, a Watchtower for defense, or a Timber Road for supply.'
+    text: 'Hold or right-click the highlighted woods and choose a Depot for troops, a Watchtower for defense, or a Timber Road for supply.'
   };
   if (state.turnSubPhase === 'REINFORCE') return {
     step: 3, title: 'Your turn to reinforce', target: campId,
@@ -209,7 +209,7 @@ export function practiceLesson(state, started, postSeen = true) {
   if (state.lastCombatResult?.conquest) {
     if (!state.supply.drops.some(crate => crate.commander === state.humanPlayerId)) return {
       step: 6, title: 'Call an HQ airdrop', highlight: campId, action: 'call-drop',
-      text: 'Right-click your HQ and choose Call airdrop. It lands on a random contested territory, pays ten armies at the end of next round, and has a five-round cooldown.'
+      text: 'Hold or right-click your HQ and choose Call airdrop. It lands on a random contested territory, pays ten armies at the end of next round, and has a five-round cooldown.'
     };
     const crown = state.territories.find(t => t.id === 2);
     const source = camp.units >= crown.units ? campId : crown.id;

@@ -3,6 +3,7 @@ import { HexGrid, Layout, Hexagon } from 'react-hexgrid';
 import { generateHexGrid } from '../utils/mapGenerator';
 
 const MapEditor = () => {
+  const [magnified, setMagnified] = useState(false);
   const [mapSize, setMapSize] = useState(12);
   const [mapShape, setMapShape] = useState('IRREGULAR');
   const [visualHexes, setVisualHexes] = useState([]);
@@ -355,7 +356,7 @@ const MapEditor = () => {
 
         {/* RIGHT: Map Canvas */}
         <div className="flex-1 bg-gray-900 rounded-2xl border border-gray-700 relative overflow-hidden flex flex-col group">
-          <div ref={containerRef} className="flex-1 flex items-center justify-center p-8 overflow-hidden">
+          <div ref={containerRef} className="editor-scroll flex-1 flex items-center justify-center p-8 overflow-hidden" data-magnified={magnified}>
             <div className="w-full h-full map-editor-preview">
               <HexGrid width="100%" height="100%" viewBox={viewBox}>
                 <Layout size={{ x: hexSize, y: hexSize }} flat={false} spacing={1.0} origin={{ x: 0, y: 0 }}>
@@ -402,7 +403,15 @@ const MapEditor = () => {
             </div>
           </div>
           
-          <div className="absolute bottom-4 left-0 w-full text-center text-xs text-gray-500 font-mono pointer-events-none">
+          <button type="button" className="editor-zoom" aria-pressed={magnified} onClick={() => {
+            const frame = containerRef.current;
+            setMagnified(!magnified);
+            requestAnimationFrame(() => {
+              frame.scrollLeft = (frame.scrollWidth-frame.clientWidth)/2;
+              frame.scrollTop = (frame.scrollHeight-frame.clientHeight)/2;
+            });
+          }}>{magnified ? 'Fit' : 'Zoom in'}</button>
+          <div className="editor-status absolute bottom-4 left-0 w-full text-center text-xs text-gray-500 font-mono pointer-events-none">
             MAP EDITOR // {territories.length} TERRITORIES // {visualHexes.filter(h => h.territoryId !== null).length} HEXES ASSIGNED
           </div>
         </div>

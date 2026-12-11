@@ -367,6 +367,7 @@ function Skirmish({ gameConfig, onLeave, onRematch, matchNumber, onPracticeCompl
               onInspectTerritory={setInspectedId} playerColorMap={playerColorMap}
               mapSize={gameConfig?.mapSize} combatHighlight={showBattle ? lastCombatResult : null} combatPreview={lesson?.attackPreview}
               showTerrain={showTerrain} />
+            {!training && isSetup && <div className="touch-hint">Drag to pan &middot; Pinch to zoom &middot; Hold a tile for actions</div>}
             {showBattle && <BoardDice result={lastCombatResult} playerName={playerName} />}
             <ReinforcementLegend forecast={reinforcementForecast} breakdown={reinforcementBreakdown}
               placing={humanTurn && turnSubPhase === 'REINFORCE'} remaining={state.reinforcementsAvailable} />
@@ -610,7 +611,7 @@ function Skirmish({ gameConfig, onLeave, onRematch, matchNumber, onPracticeCompl
                         </button>
                       )}
                       {humanTurn && hasHQ && ownAbility.id === HQ_AIRDROP && state.supplyDropsEnabled && (
-                        <p className="match-muted">Right-click your HQ for Airdrop.</p>
+                        <p className="match-muted">Hold or right-click your HQ for Airdrop.</p>
                       )}
                     </div>
                   )}

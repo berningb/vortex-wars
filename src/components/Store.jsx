@@ -230,7 +230,7 @@ export default function Store({ mode = 'store' }) {
                   aria-controls="store-item-preview" onClick={() => {
                     setSelection(previous => ({ ...previous, [tab]: item.id, [`${tab}-slot`]: item.slot }));
                     if (window.matchMedia('(max-width: 720px)').matches) {
-                      panelRef.current?.scrollIntoView({ block: 'nearest' });
+                      requestAnimationFrame(() => panelRef.current?.scrollIntoView({ block: 'start' }));
                     }
                   }}>
                   <Art item={item} />
