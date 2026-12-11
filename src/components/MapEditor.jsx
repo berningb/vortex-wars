@@ -2,7 +2,7 @@ import React, { useState, useEffect, useRef, useMemo } from 'react';
 import { HexGrid, Layout, Hexagon } from 'react-hexgrid';
 import { generateHexGrid } from '../utils/mapGenerator';
 
-const MapEditor = ({ onBack }) => {
+const MapEditor = () => {
   const [mapSize, setMapSize] = useState(12);
   const [mapShape, setMapShape] = useState('IRREGULAR');
   const [visualHexes, setVisualHexes] = useState([]);
@@ -169,7 +169,7 @@ const MapEditor = ({ onBack }) => {
   const getTerritoryColor = (territoryId) => {
     if (territoryId === null) return '#ffffff';
     const colors = [
-      '#22c55e', '#3b82f6', '#eab308', '#ef4444', '#a855f7',
+      '#1785ff', '#0dea94', '#ff29ac', '#ef4444', '#a855f7',
       '#06b6d4', '#f97316', '#ec4899', '#84cc16', '#14b8a6',
       '#6366f1', '#f59e0b'
     ];
@@ -244,13 +244,13 @@ const MapEditor = ({ onBack }) => {
 
 
   return (
-    <div className="flex flex-col items-center justify-center h-screen bg-gray-900 text-white relative">
-      <div className="w-full max-w-6xl bg-gray-800/90 backdrop-blur-lg border border-gray-700 p-8 rounded-3xl shadow-2xl flex gap-8 h-[80vh]">
+    <main className="workshop">
+      <div className="workshop-layout">
         
         {/* LEFT: Editor Controls */}
         <div className="w-80 flex flex-col space-y-6 overflow-y-auto pr-2">
-          <h2 className="text-4xl font-black text-transparent bg-clip-text bg-gradient-to-r from-green-400 to-emerald-500">
-            MAP EDITOR
+          <h2 className="text-4xl font-black">
+            Map Editor
           </h2>
           
           {/* Map Shape */}
@@ -263,7 +263,7 @@ const MapEditor = ({ onBack }) => {
                   onClick={() => setMapShape(shape)}
                   className={`flex-1 py-2 text-[10px] font-bold rounded border transition-all ${
                     mapShape === shape 
-                      ? 'bg-green-600 border-green-400 text-white shadow-lg shadow-green-900/50' 
+                      ? 'workshop-selected'
                       : 'bg-gray-700 border-gray-600 text-gray-400 hover:bg-gray-600'
                   }`}
                 >
@@ -277,13 +277,13 @@ const MapEditor = ({ onBack }) => {
           <div className="space-y-2">
             <div className="flex justify-between">
               <label className="text-gray-400 text-xs uppercase font-bold tracking-wider">Map Size</label>
-              <span className="text-green-400 text-xs font-mono">{mapSize}</span>
+              <span className="text-amber-300 text-xs font-mono">{mapSize}</span>
             </div>
             <input 
               type="range" min="6" max="25" step="1"
               value={mapSize}
               onChange={(e) => setMapSize(parseInt(e.target.value))}
-              className="w-full h-2 bg-gray-700 rounded-lg appearance-none cursor-pointer accent-green-500"
+              className="w-full h-2 bg-gray-700 rounded-lg appearance-none cursor-pointer accent-amber-300"
             />
           </div>
 
@@ -293,7 +293,7 @@ const MapEditor = ({ onBack }) => {
             <div className="space-y-2">
               <button
                 onClick={createNewTerritory}
-                className="w-full py-2 bg-green-600 hover:bg-green-500 text-white rounded font-bold text-sm"
+                className="w-full py-2 front-button front-primary rounded font-bold text-sm"
               >
                 + New Territory
               </button>
@@ -327,7 +327,7 @@ const MapEditor = ({ onBack }) => {
                     onClick={() => setSelectedTerritoryId(territory.id)}
                     className={`w-full py-2 px-3 rounded text-left text-sm flex items-center gap-2 ${
                       selectedTerritoryId === territory.id
-                        ? 'bg-green-600 border-2 border-green-400'
+                        ? 'workshop-selected border-2'
                         : 'bg-gray-700 hover:bg-gray-600 border-2 border-transparent'
                     }`}
                   >
@@ -350,25 +350,18 @@ const MapEditor = ({ onBack }) => {
             </p>
           </div>
 
-          {/* Back Button */}
-          <button 
-            onClick={onBack} 
-            className="px-6 py-3 rounded-xl font-bold text-gray-400 hover:text-white hover:bg-gray-700 transition-colors"
-          >
-            BACK
-          </button>
+
         </div>
 
         {/* RIGHT: Map Canvas */}
         <div className="flex-1 bg-gray-900 rounded-2xl border border-gray-700 relative overflow-hidden flex flex-col group">
-          <div ref={containerRef} className="flex-1 flex items-center justify-center p-8 opacity-80 group-hover:opacity-100 transition-opacity overflow-hidden">
+          <div ref={containerRef} className="flex-1 flex items-center justify-center p-8 overflow-hidden">
             <div className="w-full h-full map-editor-preview">
               <HexGrid width="100%" height="100%" viewBox={viewBox}>
                 <Layout size={{ x: hexSize, y: hexSize }} flat={false} spacing={1.0} origin={{ x: 0, y: 0 }}>
                   {visualHexes.map((hex, i) => {
-                    // Force white/gray fill for all hexes, ignoring territory color for fill
-                    const fillColor = '#e5e7eb'; // gray-200 like
-                    const isSelected = hex.territoryId === selectedTerritoryId;
+                    const fillColor = hex.territoryId === null ? '#101e33' : getTerritoryColor(hex.territoryId);
+                    const isSelected = hex.territoryId !== null && hex.territoryId === selectedTerritoryId;
                     
                     return (
                       <Hexagon 
@@ -377,20 +370,21 @@ const MapEditor = ({ onBack }) => {
                         r={hex.r} 
                         s={hex.s}
                         onClick={() => handleHexClick(hex)}
-                        className={`cursor-pointer transition-all ${
-                          isSelected ? 'brightness-95' : 'hover:brightness-95'
+                        className={`cursor-pointer transition-[filter] ${
+                          isSelected ? 'brightness-110' : 'hover:brightness-110'
                         }`}
                         style={{
                           fill: fillColor,
-                          stroke: fillColor, // Match fill to hide seams
-                          strokeWidth: '1px'
+                          fillOpacity: isSelected ? 0.95 : 0.68,
+                          stroke: hex.territoryId === null ? '#516783' : fillColor,
+                          strokeWidth: hexSize * 0.07
                         }}
                       />
                     );
                   })}
 
                   {/* Render Territory Borders */}
-                  <g stroke="black" strokeWidth="1.5" strokeLinecap="round" fill="none">
+                  <g stroke="#d9eeff" strokeWidth={hexSize * 0.09} strokeLinecap="round" fill="none">
                     {boundaryEdges.map((edge, i) => (
                       <line
                         key={`edge-${i}`}
@@ -405,16 +399,6 @@ const MapEditor = ({ onBack }) => {
                   
                 </Layout>
               </HexGrid>
-              <style>{`
-                .map-editor-preview svg g polygon,
-                .map-editor-preview svg g path {
-                  shape-rendering: geometricPrecision;
-                }
-                .map-editor-preview svg g line {
-                  stroke: #374151; /* gray-700 */
-                  stroke-width: 2;
-                }
-              `}</style>
             </div>
           </div>
           
@@ -423,7 +407,7 @@ const MapEditor = ({ onBack }) => {
           </div>
         </div>
       </div>
-    </div>
+    </main>
   );
 };
 

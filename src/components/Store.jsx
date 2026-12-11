@@ -64,7 +64,28 @@ function itemState(account, item) {
   return { hasItem, canUse, isEquipped, shortfall: Math.max(0, item.price - account.gold) };
 }
 
-function Art({ item, name }) {
+const insignia = {
+  'title-recruit': 'M5 15L24 4l19 11v8L24 12 5 23z M5 31l19-11 19 11v8L24 28 5 39z',
+  'title-scout': 'M3 30L11 9h8l3 21M26 30l3-21h8l8 21M20 22h8 M22 31a10 10 0 1 1-20 0 10 10 0 1 1 20 0 M46 31a10 10 0 1 1-20 0 10 10 0 1 1 20 0',
+  'title-cartographer': 'M44 24a20 20 0 1 1-40 0 20 20 0 1 1 40 0 M33 11L20 20l-5 17 13-9z M20 20l8 8',
+  'title-warden': 'M24 3L5 10v10q0 15 19 25 19-10 19-25V10z M24 12l4 7 8 1-6 6 1 8-7-4-7 4 1-8-6-6 8-1z',
+  'title-warlord': 'M24 3L6 17v22l11 4V29l-5-7 12 5 12-5-5 7v14l11-4V17z M24 4v14',
+  'title-standard-bearer': 'M9 45V4 M9 7q9-6 18 0t14 0v21q-6 6-14 0T9 28z',
+  'title-sovereign': 'M4 12l10 10L24 5l10 17 10-10-5 23H9z M10 41h28',
+  'hq-airdrop': 'M3 20a21 17 0 0 1 42 0q-5-5-10 0-11-6-22 0-5-5-10 0z M13 20Q14 6 24 3q10 3 11 17 M3 20l15 11-5-11 M45 20L30 31l5-11 M16 31h16v13H16z M24 31v13',
+  'hq-muster': 'M31 13a7 7 0 1 1-14 0 7 7 0 1 1 14 0 M12 41v-9a12 10 0 0 1 24 0v9z M12 12a6 6 0 1 0 0 12Q3 25 3 37h5 M36 12a6 6 0 1 1 0 12q9 1 9 13h-5'
+};
+
+function Insignia({ item }) {
+  return (
+    <svg className="store-insignia" viewBox="0 0 48 48" aria-hidden="true" style={{ color: item.color }}>
+      <path d={insignia[item.id]} stroke="currentColor" strokeWidth="2.2" strokeLinejoin="round"
+        strokeLinecap="round" fill="currentColor" fillOpacity=".2" />
+    </svg>
+  );
+}
+
+function Art({ item }) {
   if (item.slot === 'territories') {
     return <div className="store-card-art store-territory-swatch" aria-hidden="true"><GameBoard decorative gameState={SWATCH_MAPS[item.id]} /></div>;
   }
@@ -73,9 +94,8 @@ function Art({ item, name }) {
   }
   return (
     <div className="store-card-art" style={{ '--item-accent': item.color }}>
-      {item.slot === 'hqAbilities' && <span className="store-hq-emblem" aria-hidden="true">HQ <strong>{item.glyph}</strong></span>}
+      {insignia[item.id] && <Insignia item={item} />}
       {item.slot === 'races' && <RaceMascot raceId={item.id} /> }
-      {item.slot === 'titles' && <div className="store-title-sample"><span>{name}</span><strong>{item.name}</strong></div>}
       {item.slot === 'shapes' && <span className="store-badge" aria-hidden="true"><ArmyBadge emblem={RACES[0].emblem} raceId={RACES[0].id} count={8} shape={item.id} size={75} /></span>}
     </div>
   );
@@ -100,9 +120,11 @@ function ItemPreview({ item, account, buy, equip, panelRef, mode }) {
   return (
     <aside ref={panelRef} id="store-item-preview" className="store-detail" aria-label="Item preview">
       <div className="store-live-preview match-map" data-board={background} data-preview={badgePreview ? 'badge' : undefined}>
+        {item.slot === 'races' && <RaceMascot animated raceId={item.id} />}
+        {item.slot === 'hqAbilities' && <Insignia item={item} />}
         <GameBoard gameState={boardState} decorative />
         {item.slot === 'hqAbilities' && <span className="store-hq-preview" style={{ color: item.color }}>{item.glyph} armies</span>}
-        {!badgePreview && <div className="store-preview-name"><strong>{account.name}</strong><span>{title}</span></div>}
+        {!badgePreview && item.slot !== 'races' && <div className="store-preview-name"><strong>{account.name}</strong><span>{title}</span></div>}
       </div>
       <div className="store-detail-body">
         <h2>{item.name}</h2>
@@ -134,7 +156,7 @@ function ItemPreview({ item, account, buy, equip, panelRef, mode }) {
   );
 }
 
-export default function Store({ onBack, mode = 'store', onOpenPack, onOpenStore }) {
+export default function Store({ mode = 'store' }) {
   const { account, buy, equip } = useAccount();
   const [tab, setTab] = useState(mode === 'backpack' ? 'all' : 'races');
   const [ownership, setOwnership] = useState('all');
@@ -150,14 +172,8 @@ export default function Store({ onBack, mode = 'store', onOpenPack, onOpenStore 
   const selected = items.find(item => item.id === selection[tab] && item.slot === (selection[`${tab}-slot`] || item.slot)) || items[0];
 
   return (
-    <main className="front-shell store-screen" data-mode={mode}>
+    <main className="store-screen" data-mode={mode}>
       <header className="store-header">
-        <div className="store-header-actions">
-          <button className="front-button" onClick={onBack}>← Main menu</button>
-          {mode === 'store'
-            ? <button className="front-button" onClick={onOpenPack}>Backpack</button>
-            : <button className="front-button" onClick={onOpenStore}>Store</button>}
-        </div>
         <div className="store-wallet">
           {account.unlockAll && <span className="gold-pill">All access</span>}
           <span className="gold-pill"><i />{account.gold.toLocaleString()} gold</span>
@@ -198,6 +214,7 @@ export default function Store({ onBack, mode = 'store', onOpenPack, onOpenStore 
                   : (item.price === 0 || hasItem ? (hasItem && item.price ? 'Owned' : 'Included') : canUse ? 'All access' : item.price + ' gold');
               return (
                 <button key={`${item.slot}-${item.id}`} className="store-card" aria-pressed={item.id === selected.id && item.slot === selected.slot}
+                  data-equipped={isEquipped || undefined}
                   data-locked={locked || undefined}
                   data-unowned={!canUse || undefined}
                   title={locked ? `Need ${shortfall} more gold` : undefined}
@@ -207,7 +224,7 @@ export default function Store({ onBack, mode = 'store', onOpenPack, onOpenStore 
                       panelRef.current?.scrollIntoView({ block: 'nearest' });
                     }
                   }}>
-                  <Art item={item} name={account.name} />
+                  <Art item={item} />
                   <span className="store-card-caption"><strong>{item.name}</strong><span>{label}</span></span>
                 </button>
               );

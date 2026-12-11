@@ -1,7 +1,8 @@
 import React, { useState } from 'react';
 import { useAccount } from '../account/AccountContext';
+import { titleName } from '../account/catalog';
 
-export default function ProfileSettings({ onBack }) {
+export default function ProfileSettings() {
   const { account, setName } = useAccount();
   const [draft, setDraft] = useState(account?.name || '');
   const [status, setStatus] = useState(null);
@@ -24,20 +25,25 @@ export default function ProfileSettings({ onBack }) {
   };
 
   return (
-    <main className="front-shell profile-settings">
-      <button type="button" className="front-button" onClick={onBack}>Main menu</button>
+    <main className="profile-settings">
       <h1>Settings</h1>
       {account ? (
-        <form className="training-name-form" onSubmit={save}>
-          <label htmlFor="settings-commander-name">Commander name</label>
-          <input id="settings-commander-name" value={draft} maxLength={40} onChange={event => {
-            setDraft(event.target.value);
-            setStatus(null);
-          }} aria-invalid={Boolean(status?.error)} aria-describedby={status?.error ? 'settings-name-error' : undefined} />
-          {status?.error && <p id="settings-name-error" role="alert">{status.error}</p>}
-          {status?.saved && <p role="status">Commander name saved.</p>}
-          <button className="front-button front-primary" disabled={!draft.trim() || draft.trim() === account.name}>Save name</button>
-        </form>
+        <div className="profile-layout">
+          <div className="profile-identity">
+            <img src={account.picture || '/races/specter.png'} alt="" />
+            <div><strong>{account.name}</strong>{titleName(account.equipped.title)}</div>
+          </div>
+          <form className="training-name-form" onSubmit={save}>
+            <label htmlFor="settings-commander-name">Commander name</label>
+            <input id="settings-commander-name" value={draft} maxLength={40} onChange={event => {
+              setDraft(event.target.value);
+              setStatus(null);
+            }} aria-invalid={Boolean(status?.error)} aria-describedby={status?.error ? 'settings-name-error' : undefined} />
+            {status?.error && <p id="settings-name-error" role="alert">{status.error}</p>}
+            {status?.saved && <p role="status">Commander name saved.</p>}
+            <button className="front-button front-primary" disabled={!draft.trim() || draft.trim() === account.name}>Save name</button>
+          </form>
+        </div>
       ) : <p>Sign in or continue as guest to set a commander name.</p>}
     </main>
   );

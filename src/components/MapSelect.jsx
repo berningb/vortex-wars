@@ -17,6 +17,7 @@ import { generateHighPass, HIGH_PASS_NAME } from '../maps/highPass';
 import './front-end.css';
 
 const DEFAULT_CONFIG = {
+  raisedBoard: true,
   mapSize: 12,
   terrain: false,
   layout: 'continuous',
@@ -61,10 +62,10 @@ function RangeField({ label, value, min, max, onChange }) {
   );
 }
 
-export default function MapSelect({ onStartGame, onBack }) {
+export default function MapSelect({ onStartGame }) {
   const { account, ownsRace } = useAccount();
   const [config, setConfig] = useState(DEFAULT_CONFIG);
-  const [tab, setTab] = useState('Commander');
+  const [tab, setTab] = useState('Map');
   const [revision, regenerate] = useState(0);
   const { mapSize, mapShape, territorySize, terrain, layout, waterStyle } = config;
   const scenarioMap = config.scenario === 'high-pass';
@@ -89,9 +90,8 @@ export default function MapSelect({ onStartGame, onBack }) {
   const enoughTerritories = map.territories.filter(isSetupClaimable).length >= config.botCount + 1;
 
   return (
-    <main className="front-shell setup-screen">
+    <main className="setup-screen">
       <header className="setup-header">
-        <button className="front-button" onClick={onBack}>← Main menu</button>
         <h1>Skirmish setup</h1>
         <button className="front-button front-primary" disabled={!enoughTerritories}
           onClick={() => onStartGame({ ...config, initialMapData: map })}>Start match</button>
@@ -100,14 +100,18 @@ export default function MapSelect({ onStartGame, onBack }) {
         <section className="setup-preview" aria-label="Map preview">
           <div className="setup-map-header">
             <div>
-              <h2>Map preview</h2>
-              <p>{scenarioMap ? HIGH_PASS_NAME : 'Skirmish'} · {map.territories.length} territories{separated && ' / ' + map.islandCount + ' islands'} · {config.botCount + 1} commanders</p>
+              <h2>{scenarioMap ? HIGH_PASS_NAME : {
+                continuous: 'Continuous', chokepoints: 'Chokepoints', separated: 'Separated', waterways: 'Waterways'
+              }[layout]}</h2>
+              <p>{map.territories.length} territories{separated && ' / ' + map.islandCount + ' islands'} · {config.botCount + 1} commanders</p>
             </div>
             <div className="setup-options">
+              <button className="front-button" aria-pressed={config.raisedBoard}
+                onClick={() => change('raisedBoard', !config.raisedBoard)}>Raised</button>
               <button className="front-button" onClick={() => regenerate(count => count + 1)}>Reroll map</button>
             </div>
           </div>
-          <GameBoard decorative gameState={map} showTerrain={hasTerrain} />
+          <GameBoard decorative raisedBoard={config.raisedBoard} gameState={map} showTerrain={hasTerrain} />
           {(hasTerrain || map.routes) && <div className="setup-terrain-key">
             {Object.entries(TERRAIN).filter(([kind]) => map.territories.some(t => t.terrain === kind)).map(([, { label, color, description }]) => (
               <span key={label} title={description}><i style={{ backgroundColor: color }} />{label}</span>
@@ -127,7 +131,7 @@ export default function MapSelect({ onStartGame, onBack }) {
           <div className="setup-content">
             {tab === 'Commander' && <>
               <div className="setup-race">
-                <RaceMascot raceId={race.id} />
+                <RaceMascot animated raceId={race.id} />
                 <div>
                   <h2>{race.name}</h2>
                   <p><strong>{race.bonusName}</strong> · {race.bonusDesc}</p>
@@ -144,13 +148,13 @@ export default function MapSelect({ onStartGame, onBack }) {
                     return (
                       <button key={entry.id} className="front-button" aria-pressed={unlocked && entry.id === race.id}
                         disabled={!unlocked} onClick={() => change('playerRace', entry.id)}>
-                        <img src={entry.emblem} alt="" />
+                        <RaceMascot raceId={entry.id} />
                         <span>{entry.name}{!unlocked && <small>{racePrice(entry.id)} gold</small>}</span>
                       </button>
                     );
                   })}
                 </div>
-                <p className="setup-race-note">Locked races can be bought in the store. You have {account.gold} gold.</p>
+                {!account.unlockAll && <p className="setup-race-note">Locked races can be bought in the store. You have {account.gold} gold.</p>}
               </fieldset>
               <fieldset className="setup-field">
                 <legend>Army color</legend>
