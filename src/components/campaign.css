@@ -1,0 +1,81 @@
+.mode-choices { display: flex; gap: 1.3vw; position: relative; }
+.mode-choices .vortex-play { width: clamp(160px, 19vw, 385px); font-size: clamp(20px, 1.9vw, 40px); }
+.mode-choices .vortex-play:last-child { background: linear-gradient(155deg,#182e48,#060d1b); color: #ffda88; }
+.mode-choices .vortex-play:last-child:hover { background: #213b5b; }
+.campaign-location { color: var(--accent); }
+.campaign header { display: flex; align-items: center; justify-content: space-between; margin-bottom: 1.8vh; }
+.campaign h1, .campaign h2 { font-weight: 900; letter-spacing: -.045em; line-height: 1.12; }
+.campaign h1 { font-size: clamp(26px,3vw,52px); }
+.campaign h2 { font-size: clamp(24px,2.2vw,38px); margin-top: 4px; }
+.campaign strong { color: #ffd474; }
+.menu-stage .campaign { width: min(100%, 1550px, 147vh); padding: clamp(12px,1.55vw,26px); }
+.campaign-layout { display: grid; grid-template-columns: minmax(0,1fr) clamp(260px,23vw,360px); align-items: center; gap: 2vw; }
+.campaign-atlas { min-width: 0; }
+.campaign-viewport {
+  aspect-ratio: 3/2;
+  overflow: auto;
+  border-radius: 16px;
+  border: 1px solid #526580;
+  scrollbar-width: thin;
+}
+.campaign-world {
+  aspect-ratio: 3/2;
+  height: 100%;
+  background: url('/campaign.png') center/100% 100%;
+}
+.campaign-viewport[data-zoom=true] .campaign-world { width: max(160%, 1120px); height: auto; }
+.campaign-world svg { width: 100%; height: 100%; display: block; user-select: none; }
+.campaign-world [role=button] { cursor: pointer; outline: none; }
+.world-cells { fill: #06132644; stroke: #deefff78; stroke-width: 1; }
+[data-status=Cleared] .world-cells { fill: #0078ff99; stroke: #71ddff; }
+[data-status=Available] .world-cells { fill: #ffc44a; stroke: #ffe69a; stroke-width: 3; }
+.hex-number {
+  pointer-events: none;
+  text-anchor: middle;
+  font: 850 15px system-ui,sans-serif;
+  fill: white;
+  stroke: #030b16;
+  stroke-width: 3px;
+  paint-order: stroke;
+}
+.hex-number[data-visible=false] { opacity: 0; }
+[data-status=Available] .hex-number { fill: #171101; stroke: none; }
+.campaign-world [role=button]:is(:hover,:focus-visible) .hex-number { opacity: 1; }
+.campaign-world [role=button]:is(:hover,:focus-visible) .world-cells { fill: #fff2ae80; stroke: white; stroke-width: 3; }
+.campaign-world [data-shaded=true] .world-cells { fill: #020916c9; stroke: #233149; }
+.campaign-world [data-shaded=true]:is(:hover,:focus-visible) .world-cells { fill: #0b192bc9; stroke: #abbdda; }
+.world-selection { fill: none; stroke: #ffdd76; stroke-width: 4; pointer-events: none; filter: drop-shadow(0 1px 3px #000); }
+.atlas-controls { display: flex; justify-content: space-between; margin-top: 8px; }
+.atlas-controls button { color: #ffda86; font-weight: 700; padding: 6px 9px; background: #0e2035; border-radius: 7px; }
+@media (prefers-reduced-motion: no-preference) {
+  [data-status=Available] .world-cells { animation: frontier-light 1.5s ease-in-out infinite alternate; }
+}
+@keyframes frontier-light { to { filter: drop-shadow(0 0 9px #ffad15); } }
+.area-lines { pointer-events: none; }
+.area-lines path { fill: none; stroke: #041126df; stroke-width: 3.5; stroke-linecap: round; }
+.area-lines text {
+  text-anchor: middle; dominant-baseline: middle;
+  font: 850 20px system-ui,sans-serif;
+  stroke: #031023; stroke-width: 6; paint-order: stroke; stroke-linejoin: round;
+}
+@media (max-width: 760px) { .area-lines text { font-size: 23px; } }
+.campaign aside { display: grid; gap: 12px; }
+.campaign aside .area-progress { color: #ffdb89; font-size: 13px; }
+.campaign aside img { width: 100%; height: clamp(68px,16vh,184px); object-fit: contain; margin-bottom: 12px; filter: drop-shadow(0 6px 14px #fbac463d); }
+.campaign aside p { color: #c6d1e0; margin-top: 10px; }
+.campaign-race { display: flex; align-items: center; gap: 12px; font-weight: 700; }
+.campaign-race .race-mascot { --mascot-size: 62px; }
+.campaign-race > span:last-child { flex: 1; }
+.campaign-race select { width: 100%; margin-top: 4px; background: #0d2035; border: 1px solid #53667d; border-radius: 7px; padding: 8px; }
+@media (max-width: 980px) {
+  .campaign-location { display: none; }
+}
+@media (max-width: 760px) {
+  .campaign-layout { grid-template-columns: 1fr; gap: 18px; }
+  .campaign aside img { float: right; width: 23%; height: 72px; }
+  .campaign aside { gap: 10px; }
+}
+@media (max-width: 470px) {
+  .mode-choices { flex-direction: column; gap: 12px; }
+  .mode-choices .vortex-play { width: 230px; }
+}

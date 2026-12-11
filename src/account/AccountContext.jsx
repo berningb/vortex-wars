@@ -1,3 +1,4 @@
+import { afterVictory, savedProgress } from '../maps/campaign';
 import React, { createContext, useCallback, useContext, useEffect, useMemo, useState } from 'react';
 import { signOutGoogle } from '../firebase';
 import { BACKGROUNDS, FREE_RACES, RACE_PRICES, SHAPES, TITLES } from './catalog';
@@ -28,6 +29,7 @@ function createProfile(identity) {
     email: identity.email || '',
     picture: identity.picture || '',
     gold: 0,
+    campaignHexes: 0,
     unlockAll: identity.provider === 'google' || identity.id === 'guest',
     owned: emptyOwned(),
     equipped: {
@@ -63,6 +65,7 @@ function normalize(profile) {
   };
   return {
     ...profile,
+    campaignHexes: savedProgress(profile),
     tutorialOffered: profile.tutorialOffered !== false,
     gold: Math.max(0, Number(profile.gold) || 0),
     unlockAll,
@@ -190,13 +193,17 @@ export function AccountProvider({ children }) {
     });
   }, [update]);
 
-  const awardVictory = useCallback((matchKey, amount) => {
+  const awardVictory = useCallback((matchKey, amount, campaignIndex) => {
     if (!matchKey || amount <= 0) return 0;
     const paid = JSON.parse(sessionStorage.getItem(PAID_KEY) || '{}');
     if (paid[matchKey]) return Number(paid[matchKey]) || 0;
     paid[matchKey] = amount;
     sessionStorage.setItem(PAID_KEY, JSON.stringify(paid));
-    update(profile => ({ ...profile, gold: profile.gold + amount }));
+    update(profile => ({
+      ...profile,
+      gold: profile.gold + amount,
+      campaignHexes: afterVictory(profile.campaignHexes, campaignIndex)
+    }));
     return amount;
   }, [update]);
 
