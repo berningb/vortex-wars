@@ -103,6 +103,26 @@ export function territoryBuilds(terrain = 'plains', race, includeAllRaces = fals
   return standard.concat(signature);
 }
 
+export function buildingFamilies(terrain = 'plains', race, includeAllRaces = false) {
+  const families = new Map();
+  for (const kind of territoryBuilds(terrain, race, includeAllRaces)) {
+    const piece = TERRITORY_UPGRADES[kind];
+    const purpose = piece.race ? kind : ['income', 'supply', 'reroll', 'attack'].find(key => piece[key]);
+    if (!families.has(purpose)) families.set(purpose, []);
+    families.get(purpose).push(kind);
+  }
+  return [...families.values()].map(tiers => tiers.sort((a, b) =>
+    TERRITORY_UPGRADES[a].cost - TERRITORY_UPGRADES[b].cost));
+}
+
+export function nextTerritoryBuilds(territory, race) {
+  const families = buildingFamilies(territory.terrain, race);
+  if (!territory.upgrade) return families.map(tiers => tiers[0]);
+  const tiers = families.find(family => family.includes(territory.upgrade));
+  const next = tiers?.[tiers.indexOf(territory.upgrade) + 1];
+  return next ? [next] : [];
+}
+
 export function buildingSupply(territory, territories, adjacency) {
   if (territory.upgrade === 'grove' && !adjacency[territory.id]?.some(id =>
     territories.some(t => t.id === id && t.owner === territory.owner && ['forest', 'marsh'].includes(t.terrain))
@@ -116,7 +136,7 @@ export function upgradeBlock(territory, kind, builtThisTurn, territories = [], r
   }
   if (!territoryBuilds(territory.terrain, race).includes(kind)) return 'Unavailable on this terrain';
   if (kind === 'beachDepot' && !territory.newFront) return 'Requires a recent capture';
-  if (territory.upgrade) return 'Already upgraded';
+  if (!nextTerritoryBuilds(territory, race).includes(kind)) return 'Requires the previous tier';
   if (builtThisTurn) return 'One build per turn';
   if (kind === 'stable' && territories.some(t => t.owner === territory.owner && t.upgrade === 'stable')) {
     return 'Stable already built';
