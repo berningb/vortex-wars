@@ -3,6 +3,7 @@ import { generateMap } from '../utils/mapGenerator';
 import { RACES } from '../constants/races';
 import { territoryAdjacency } from '../utils/mapRoutes';
 import { TERRAIN } from '../utils/terrain';
+import { connectedDepots, TERRITORY_UPGRADES, upgradeBlock } from '../utils/territoryUpgrades';
 import { resolveCombatRoll } from '../utils/combatDice';
 import {
   readSetupRules,
@@ -14,7 +15,9 @@ import {
   resolveOpeningPicks
 } from '../utils/openingSetup';
 import { roundSpoils } from '../utils/roundSpoils';
-import { HQ_DROP_COOLDOWN, createDrop, newSupplyState, resolveSupplyDrops, supplyTargets } from '../utils/supplyDrops';
+import { PRACTICE_RACE_IDS, practiceClaimTargets, practiceRivalTarget } from '../maps/training';
+import { getHQAbility, HQ_AIRDROP, HQ_MUSTER, HQ_ABILITY_COOLDOWN } from '../utils/hqAbilities';
+import { createDrop, newSupplyState, resolveSupplyDrops, supplyTargets } from '../utils/supplyDrops';
 import {
   COMMAND_POST_GOAL,
   advanceLimits,
@@ -142,6 +145,21 @@ const getTurnDuration = (phase, subPhase) => {
   return 15;
 };
 
+function reinforcementTotals(player, state, raceState) {
+  const { largest, bestSupply, outposts } = getConnectedTerritoryTotals(player, state.territories, state.adjacencyMap);
+  const raceId = state.playerProfiles[player]?.race.id;
+  const territoryBonus = Math.floor(bestSupply / 3);
+  const ancientBonus = raceId === 'ancient' && largest >= 6 ? 1 : 0;
+  const divinityBonus = raceId === 'celestial' && raceState.hasActedBefore[player]
+    && !raceState.attackedSinceLastReinforce[player] ? 2 : 0;
+  const outpostBonus = raceId === 'steward' && outposts >= 2 ? 1 : 0;
+  return {
+    base: BASE_REINFORCEMENT, territoryBonus, bestSupply, ancientBonus, divinityBonus, outpostBonus,
+    depotBonus: connectedDepots(player, state.territories, state.adjacencyMap).length,
+    total: BASE_REINFORCEMENT + territoryBonus + ancientBonus + divinityBonus + outpostBonus
+  };
+}
+
 const getNextPlayer = (current, playerIds) => {
   const idx = playerIds.indexOf(current);
   if (idx === -1 || idx === playerIds.length - 1) return playerIds[0];
@@ -182,16 +200,17 @@ const playerHasAttack = (s, player) => (s.territories || []).some(source => (
 export const useGameLogic = (config, { autoplay = false, suspendAutoplay = false } = {}) => {
   const mapSize = config?.mapSize || 4;
   const botCount = config?.botCount || 1;
-  const humanPlayerId = 1;
-
-  const playerIds = [humanPlayerId];
-  for (let i = 0; i < botCount; i++) playerIds.push(2 + i);
+  const humanPlayerId = config?.training ? 2 : 1;
+  const playerIds = Array.from({ length: botCount + 1 }, (_, index) => index + 1);
 
   const [territories, setTerritories] = useState([]);
   const [visualHexes, setVisualHexes] = useState([]);
   const [adjacencyMap, setAdjacencyMap] = useState({});
   const [playerProfiles, setPlayerProfiles] = useState({});
   const [currentPlayer, setCurrentPlayer] = useState(humanPlayerId);
+  const builtThisTurn = useRef(false);
+  const [trainingNotice, setTrainingNotice] = useState(null);
+  const [trainingOpeningCamp] = useState(() => config?.training ? (Math.random() < .5 ? 0 : 4) : null);
   const [gamePhase, setGamePhase] = useState(PHASES.SETUP_SELECTION);
   const [turnSubPhase, setTurnSubPhase] = useState(SUB_PHASES.REINFORCE);
   const [selectedTerritoryId, setSelectedTerritoryId] = useState(null);
@@ -257,11 +276,17 @@ export const useGameLogic = (config, { autoplay = false, suspendAutoplay = false
     pendingPicks,
     commandScore,
     winnerId,
-    pendingTransfer
+    pendingTransfer,
+    trainingNotice
   };
 
   const commit = (partial) => {
     latestRef.current = { ...latestRef.current, ...partial };
+  };
+
+  const updateTrainingNotice = (notice) => {
+    setTrainingNotice(notice);
+    commit({ trainingNotice: notice });
   };
 
   const pushLog = (msg) => {
@@ -301,9 +326,12 @@ export const useGameLogic = (config, { autoplay = false, suspendAutoplay = false
     let nextTerritories = data.territories.map(t => ({ ...t, owner: 0, units: 0, isHeadquarters: false }));
     let phase = PHASES.SETUP_SELECTION;
     let opening = rules.hiddenOpening ? 'hidden' : 'open';
+    const training = Boolean(config?.training);
     const startInCombat = autoplay && config?.demoStartInCombat;
     const startSubPhase = startInCombat ? SUB_PHASES.ATTACK : SUB_PHASES.REINFORCE;
-    if (startInCombat) {
+    if (training) {
+      nextTerritories = data.territories;
+    } else if (startInCombat) {
       nextTerritories = data.territories;
       phase = PHASES.GAME_LOOP;
       opening = 'done';
@@ -333,13 +361,15 @@ export const useGameLogic = (config, { autoplay = false, suspendAutoplay = false
         race = RACES.find(r => r.id === (config?.playerRace || 'human')) || RACES[0];
       } else {
         const availableRaces = RACES.filter(r => !r.isLocked);
-        race = availableRaces[Math.floor(Math.random() * availableRaces.length)];
+        race = training ? RACES.find(r => r.id === 'cyborg') : availableRaces[Math.floor(Math.random() * availableRaces.length)];
       }
       profiles[pid] = {
         id: pid,
         isBot: autoplay || pid !== humanPlayerId,
+        hqAbility: pid === humanPlayerId ? getHQAbility(config?.hqAbility).id
+          : training ? HQ_MUSTER : HQ_AIRDROP,
         race,
-        name: pid === humanPlayerId ? (config?.commanderName || 'Commander') : `Bot ${pid - 1}`,
+        name: pid === humanPlayerId ? (config?.commanderName || 'Commander') : `Bot ${pid < humanPlayerId ? pid : pid - 1}`,
         selectedSkins: pid === humanPlayerId ? {
           ...(config?.selectedSkins || {}),
           shape: config?.emblemShape || 'shape-circle'
@@ -349,10 +379,11 @@ export const useGameLogic = (config, { autoplay = false, suspendAutoplay = false
     setPlayerProfiles(profiles);
 
     const armies = {};
-    playerIds.forEach(id => { armies[id] = startInCombat ? 0 : startingArmiesFor(profiles[id].race); });
+    playerIds.forEach(id => { armies[id] = training ? (id === humanPlayerId ? 3 : 0) : startInCombat ? 0 : startingArmiesFor(profiles[id].race); });
     setPlayerArmies(armies);
     setCurrentPlayer(humanPlayerId);
     setGamePhase(phase);
+    setTrainingNotice(null);
     setTurnSubPhase(startSubPhase);
     setReinforcementsAvailable(0);
     setReinforcementBreakdown(null);
@@ -383,10 +414,11 @@ export const useGameLogic = (config, { autoplay = false, suspendAutoplay = false
       pendingPicks: {},
       commandScore: {},
       winnerId: null,
-      pendingTransfer: null
+      pendingTransfer: null,
+      trainingNotice: null
     });
     if (!startInCombat && rules.claimMode === 'random') pushLog('Territories dealt at random.');
-  }, [config?.initialMapData, mapSize, config?.mapShape, config?.playerRace, botCount, config?.claimMode, config?.expansion, config?.hiddenOpening, config?.headquarters, config?.commandPosts, config?.supplyDrops, config?.demoRaces, config?.demoStartInCombat, autoplay]);
+  }, [config?.initialMapData, mapSize, config?.mapShape, config?.playerRace, config?.hqAbility, botCount, config?.claimMode, config?.expansion, config?.hiddenOpening, config?.headquarters, config?.commandPosts, config?.supplyDrops, config?.demoRaces, config?.demoStartInCombat, config?.training, autoplay]);
 
   const beginSetupTurn = (player) => {
     const now = Date.now();
@@ -431,18 +463,12 @@ export const useGameLogic = (config, { autoplay = false, suspendAutoplay = false
     }
 
     losingStreakRef.current = null;
-    const { largest, bestSupply, outposts } = getConnectedTerritoryTotals(player, s.territories, s.adjacencyMap);
-    const territoryBonus = Math.floor(bestSupply / 3);
-    const race = s.playerProfiles[player]?.race;
     const rs = raceStateRef.current;
-    let ancientBonus = 0;
-    let divinityBonus = 0;
-    if (race?.id === 'ancient' && largest >= 6) ancientBonus = 1;
-    if (race?.id === 'celestial' && rs.hasActedBefore[player] && !rs.attackedSinceLastReinforce[player]) divinityBonus = 2;
-    const outpostBonus = race?.id === 'steward' && outposts >= 2 ? 1 : 0;
-    const totalReinforcements = BASE_REINFORCEMENT + territoryBonus + ancientBonus + divinityBonus + outpostBonus;
+    const breakdown = reinforcementTotals(player, s, rs);
+    const { total: totalReinforcements, ancientBonus, divinityBonus, outpostBonus } = breakdown;
     roundRef.current = { battles: 0, conquests: 0 };
     setRoundStats(roundRef.current);
+    const firstTurn = !rs.hasActedBefore[player];
     rs.hasActedBefore[player] = true;
     rs.attackedSinceLastReinforce[player] = false;
     rs.specterRecovered[player] = false;
@@ -456,10 +482,10 @@ export const useGameLogic = (config, { autoplay = false, suspendAutoplay = false
       setCommandScore(nextScore);
       commit({ commandScore: nextScore });
       if (held > 0) {
-        pushLog(`${labelFor(player)} holds ${held} command ${held === 1 ? 'post' : 'posts'}. Score ${score}.`);
+        pushLog(`${labelFor(player)} holds ${held} capture ${held === 1 ? 'point' : 'points'}. Score ${score}.`);
       }
       if (score >= COMMAND_POST_GOAL) {
-        endMatch(player, `${labelFor(player)} reached ${COMMAND_POST_GOAL} command points.`);
+        endMatch(player, `${labelFor(player)} reached ${COMMAND_POST_GOAL} points.`);
         return;
       }
     }
@@ -470,9 +496,22 @@ export const useGameLogic = (config, { autoplay = false, suspendAutoplay = false
     ].filter(Boolean).join(', ');
     const now = Date.now();
 
+    builtThisTurn.current = false;
+    const depots = new Set(connectedDepots(player, s.territories, s.adjacencyMap));
+    const practiceDepotSite = config?.training && player === s.humanPlayerId && firstTurn
+      ? s.territories.find(t => t.owner === player && t.terrain === 'forest') : null;
+    const nextTerritories = s.territories.map(t => {
+      if (t.id === practiceDepotSite?.id) return { ...t, units: Math.max(t.units, 4) };
+      if (depots.has(t.id)) return { ...t, units: t.units + 1 };
+      if (t.owner === player && t.upgrade === 'watchtower') return { ...t, watchtowerReady: true };
+      return t;
+    });
+    setTerritories(nextTerritories);
+    commit({ territories: nextTerritories });
     setGamePhase(PHASES.GAME_LOOP);
     setReinforcementsAvailable(totalReinforcements);
-    setReinforcementBreakdown({ base: BASE_REINFORCEMENT, territoryBonus, bestSupply, ancientBonus, divinityBonus, outpostBonus });
+    setReinforcementBreakdown(breakdown);
+    if (config?.training && player !== s.humanPlayerId) updateTrainingNotice({ kind: 'blue-reinforce' });
     setTurnSubPhase(SUB_PHASES.REINFORCE);
     setCurrentPlayer(player);
     setTurnStartTime(now);
@@ -489,20 +528,32 @@ export const useGameLogic = (config, { autoplay = false, suspendAutoplay = false
     pushLog(`${player === s.humanPlayerId ? 'Player' : (s.playerProfiles[player]?.name || `Bot ${player - 1}`)} turn. +${totalReinforcements} Armies${bonusNote ? ` (${bonusNote})` : ''}`);
   };
 
-  const callSupplyDrop = (player) => {
+  const useHQAbility = (player) => {
     const s = latestRef.current;
     const supply = supplyRef.current;
-    if (!config?.supplyDrops || pausedAt.current !== null || s.gamePhase !== PHASES.GAME_LOOP
-      || s.pendingTransfer || s.currentPlayer !== player || supply.round < (supply.hqReady[player] || 1)
-      || !s.territories.some(t => t.owner === player && t.isHeadquarters)) return false;
-    const drop = createDrop(supply, s.territories, s.adjacencyMap, player);
+    const hq = s.territories.find(t => t.owner === player && t.isHeadquarters);
+    if (!hq || pausedAt.current !== null || s.gamePhase !== PHASES.GAME_LOOP
+      || s.pendingTransfer || s.trainingNotice || s.currentPlayer !== player
+      || supply.round < (supply.hqReady[player] || 1)) return false;
+
+    const ability = getHQAbility(s.playerProfiles[player]?.hqAbility);
+    const nextSupply = { ...supply, hqReady: { ...supply.hqReady, [player]: supply.round + HQ_ABILITY_COOLDOWN } };
+    if (ability.id === HQ_MUSTER) {
+      const nextTerritories = s.territories.map(t => t.id === hq.id ? { ...t, units: t.units + ability.armies } : t);
+      setTerritories(nextTerritories);
+      commit({ territories: nextTerritories });
+      updateSupply(nextSupply);
+      if (config?.training) updateTrainingNotice({ kind: 'hq-muster', id: hq.id });
+      pushLog(labelFor(player) + ' used Muster to add ' + ability.armies + ' armies to their HQ.');
+      return true;
+    }
+
+    if (!config?.supplyDrops) return false;
+    const drop = createDrop(supply, s.territories, s.adjacencyMap, player, config?.training ? 2 : undefined);
     if (!drop) return false;
-    updateSupply({
-      ...supply,
-      drops: [...supply.drops, drop],
-      hqReady: { ...supply.hqReady, [player]: supply.round + HQ_DROP_COOLDOWN }
-    });
-    pushLog(labelFor(player) + ' called in an HQ airdrop. It pays out at the end of round ' + drop.dueRound + '.');
+    updateSupply({ ...nextSupply, drops: [...supply.drops, drop] });
+    if (config?.training) updateTrainingNotice({ kind: 'hq-drop', id: drop.territoryId });
+    pushLog(labelFor(player) + ' called an HQ airdrop. It pays +' + drop.armies + ' at the end of round ' + drop.dueRound + '.');
     return true;
   };
 
@@ -518,7 +569,7 @@ export const useGameLogic = (config, { autoplay = false, suspendAutoplay = false
     const order = s.playerIds;
     const currentIndex = order.indexOf(player);
     const remaining = order.slice(currentIndex + 1).some(id => s.territories.some(t => t.owner === id));
-    if (config?.supplyDrops && !remaining) {
+    if (!remaining) {
       const supply = supplyRef.current;
       const resolved = resolveSupplyDrops(supply, s.territories);
       if (resolved.territories !== s.territories) {
@@ -529,11 +580,20 @@ export const useGameLogic = (config, { autoplay = false, suspendAutoplay = false
         pushLog(labelFor(reward.owner) + ' secured +' + reward.armies + ' armies at ' + reward.name + '.');
       }
       const next = { ...supply, round: supply.round + 1, drops: resolved.drops };
-      updateSupply((next.round - 1) % 3 === 0
+      updateSupply(config?.supplyDrops && !config?.training && (next.round - 1) % 3 === 0
         ? addFieldDrop(next, resolved.territories, s.adjacencyMap)
         : next);
     }
-    beginGameTurn(getNextPlayer(player, order));
+    beginGameTurn(config?.training ? s.humanPlayerId : getNextPlayer(player, order));
+  };
+
+  const advancePracticeRound = () => {
+    if (!config?.training || pausedAt.current !== null) return;
+    const s = latestRef.current;
+    if (s.gamePhase !== PHASES.GAME_LOOP || supplyRef.current.round < 2 || s.currentPlayer !== s.humanPlayerId) return;
+    if (s.territories.some(t => t.isCommandPost && t.owner === s.humanPlayerId)) {
+      advanceGameTurn(s.humanPlayerId);
+    }
   };
 
   const beginSpoils = (spoils) => {
@@ -541,6 +601,7 @@ export const useGameLogic = (config, { autoplay = false, suspendAutoplay = false
     const now = Date.now();
     setReinforcementsAvailable(spoils.amount);
     setReinforcementBreakdown({ kind: 'spoils', ...spoils });
+    if (config?.training && s.currentPlayer !== s.humanPlayerId) updateTrainingNotice({ kind: 'blue-spoils' });
     setTurnSubPhase(SUB_PHASES.SPOILS);
     setTurnStartTime(now);
     setSelectedTerritoryId(null);
@@ -590,7 +651,7 @@ export const useGameLogic = (config, { autoplay = false, suspendAutoplay = false
     }
     setGamePhase(PHASES.GAME_LOOP);
     commit({ gamePhase: PHASES.GAME_LOOP });
-    if (config?.supplyDrops) updateSupply(addFieldDrop(supplyRef.current, s.territories, s.adjacencyMap));
+    if (config?.supplyDrops && !config?.training) updateSupply(addFieldDrop(supplyRef.current, s.territories, s.adjacencyMap));
     beginGameTurn(s.playerIds[0]);
   };
 
@@ -670,6 +731,12 @@ export const useGameLogic = (config, { autoplay = false, suspendAutoplay = false
 
     const target = s.territories.find(t => t.id === tId);
     if (!isSetupClaimable(target)) return;
+    if (config?.training) {
+      const allowed = player === s.humanPlayerId
+        ? practiceClaimTargets(s.territories, player)
+        : [practiceRivalTarget(s.territories, trainingOpeningCamp)];
+      if (!allowed.includes(tId)) return;
+    }
 
     if (s.openingPhase === 'hidden') {
       if (s.pendingPicks[player] != null) return;
@@ -693,6 +760,14 @@ export const useGameLogic = (config, { autoplay = false, suspendAutoplay = false
     setTerritories(nextTerritories);
     commit({ territories: nextTerritories });
 
+    if (config?.training) {
+      pushLog(labelFor(player) + ' claimed ' + target.name + '.');
+      const nextPlayer = getNextPlayer(player, s.playerIds);
+      if (player !== s.humanPlayerId) updateTrainingNotice({ kind: 'blue-claim', id: tId, final: !!target.isCommandPost });
+      if (!nextTerritories.some(isSetupClaimable)) endSelection(nextPlayer, nextTerritories);
+      else beginSetupTurn(nextPlayer);
+      return;
+    }
     if (!nextTerritories.some(isSetupClaimable)) {
       endSelection(getNextPlayer(player, s.playerIds), nextTerritories);
       return;
@@ -861,9 +936,14 @@ export const useGameLogic = (config, { autoplay = false, suspendAutoplay = false
     const previous = losingStreakRef.current;
     const sameAttack = previous?.sourceId === sourceId && previous?.targetId === targetId;
     const rs = raceStateRef.current;
+    // Blue loses both practice attacks. Red trades losses on the first counterattack.
+    let practiceDie = 0;
+    const rehearsal = attacker !== s.humanPlayerId ? [.05, .75, .9]
+      : target.units >= 3 ? [.91, .05, .55, .55] : [.91, .75, .05];
     const dice = resolveCombatRoll({
       source, target, attackerRace, defenderRace, losingStreak: sameAttack ? previous.count : 0,
-      foresightAvailable: !rs.foresightUsed[attacker]
+      foresightAvailable: !rs.foresightUsed[attacker],
+      random: config?.training ? () => rehearsal[practiceDie++] ?? .1 : Math.random
     });
     const { attLoss, defLoss, armorSaved, overwhelmSaved } = dice;
     if (dice.foresight) rs.foresightUsed[attacker] = true;
@@ -931,13 +1011,17 @@ export const useGameLogic = (config, { autoplay = false, suspendAutoplay = false
       return;
     }
 
+    if (config?.training && defender === s.humanPlayerId) {
+      updateTrainingNotice({ kind: 'defense-result', hqId: targetId, enemyUnits: newAttUnits });
+    }
     const nextTerritories = s.territories.map(t => {
       if (t.id === sourceId) return { ...t, units: newAttUnits };
-      if (t.id === targetId) return { ...t, units: newDefUnits };
+      if (t.id === targetId) return { ...t, units: newDefUnits, watchtowerReady: t.watchtowerReady && !dice.watchtowerReroll };
       return t;
     });
     const notes = [
       dice.comebackTriggered ? 'Comeback won a comparison' : null,
+      dice.watchtowerReroll ? 'Watchtower rerolled a 1' : null,
       armorSaved ? 'Armor held' : null,
       overwhelmSaved ? 'Overwhelm' : null
     ].filter(Boolean);
@@ -1038,11 +1122,18 @@ export const useGameLogic = (config, { autoplay = false, suspendAutoplay = false
 
   const handleTerritoryClick = (tId) => {
     const s = latestRef.current;
+    if (s.trainingNotice && (s.trainingNotice.kind !== 'blue-claim' || s.trainingNotice.final)) return;
     if (pausedAt.current !== null) return;
     if (s.currentPlayer !== s.humanPlayerId) return;
     if (s.gamePhase === PHASES.GAME_OVER) return;
 
-    if (s.gamePhase === PHASES.SETUP_SELECTION) handleSetupSelection(tId, s.humanPlayerId);
+    if (s.gamePhase === PHASES.SETUP_SELECTION) {
+      if (s.trainingNotice?.kind === 'blue-claim') {
+        if (!practiceClaimTargets(s.territories, s.humanPlayerId).includes(tId)) return;
+        updateTrainingNotice(null);
+      }
+      handleSetupSelection(tId, s.humanPlayerId);
+    }
     else if (s.gamePhase === PHASES.SETUP_HQ && s.territories.some(t => t.id === tId && t.owner === s.humanPlayerId)) {
       setSelectedTerritoryId(tId);
       commit({ selectedTerritoryId: tId });
@@ -1107,6 +1198,11 @@ export const useGameLogic = (config, { autoplay = false, suspendAutoplay = false
     }
 
     if (s.gamePhase === PHASES.SETUP_SELECTION) {
+      if (config?.training) {
+        const target = practiceRivalTarget(s.territories, trainingOpeningCamp);
+        if (target != null) handleSetupSelection(target, botId);
+        return;
+      }
       const { ids } = getClaimOptions(s, botId);
       if (ids.length === 0) {
         advanceOpenSelection(botId, s.territories);
@@ -1131,8 +1227,24 @@ export const useGameLogic = (config, { autoplay = false, suspendAutoplay = false
       return;
     }
 
+    if (config?.training) {
+      const crown = s.territories.find(t => t.owner === botId && t.isCommandPost);
+      if (s.turnSubPhase === SUB_PHASES.REINFORCE) {
+        if (useHQAbility(botId)) return;
+        const target = crown && crown.units < 3 ? crown
+          : s.territories.filter(t => t.owner === botId && !t.isCommandPost).sort((a, b) => a.units - b.units)[0];
+        if (target) placeReinforcement(target.id, botId);
+      } else if (s.turnSubPhase === SUB_PHASES.SPOILS && crown) {
+        placeReinforcement(crown.id, botId);
+      } else if (s.turnSubPhase === SUB_PHASES.ATTACK && roundRef.current.battles > 0) {
+        const hq = s.territories.find(t => t.owner === s.humanPlayerId && t.isHeadquarters);
+        if (crown?.units > 1 && hq) handleAttack(crown.id, hq.id, botId);
+        else finishFortify();
+      }
+      return;
+    }
     if (s.turnSubPhase === SUB_PHASES.REINFORCE || s.turnSubPhase === SUB_PHASES.SPOILS) {
-      if (s.turnSubPhase === SUB_PHASES.REINFORCE) callSupplyDrop(botId);
+      if (s.turnSubPhase === SUB_PHASES.REINFORCE) useHQAbility(botId);
       if (s.reinforcementsAvailable <= 0) return;
       const owned = getBotFront(s, botId);
       const threatenedHQ = owned.find(entry => entry.territory.isHeadquarters && entry.pressure > 0);
@@ -1181,22 +1293,24 @@ export const useGameLogic = (config, { autoplay = false, suspendAutoplay = false
   timeoutRef.current = handleTimeout;
 
   useEffect(() => {
-    if (paused || suspendAutoplay) return;
+    if (paused || suspendAutoplay || trainingNotice) return;
     if (!playerProfiles[currentPlayer]?.isBot) return;
     if (territories.length === 0) return;
     if (gamePhase === PHASES.GAME_OVER) return;
 
-    const delay = autoplay
+    const trainingClaim = config?.training && gamePhase === PHASES.SETUP_SELECTION;
+    const delay = config?.training
+      ? (trainingClaim ? 800 : 460) : autoplay
       ? (gamePhase === PHASES.GAME_LOOP && turnSubPhase === SUB_PHASES.ATTACK ? 1150 : 220)
       : (gamePhase === PHASES.GAME_LOOP ? 700 : 280);
     const timer = setTimeout(() => {
       if (pausedAt.current === null) runAIRef.current(currentPlayer);
     }, delay);
     return () => clearTimeout(timer);
-  }, [currentPlayer, gamePhase, turnSubPhase, reinforcementsAvailable, territories, paused, autoplay, suspendAutoplay, playerProfiles]);
+  }, [currentPlayer, gamePhase, turnSubPhase, reinforcementsAvailable, territories, paused, autoplay, suspendAutoplay, playerProfiles, config?.training, trainingNotice]);
 
   useEffect(() => {
-    if (paused || autoplay) return;
+    if (paused || autoplay || config?.training) return;
     const tick = () => {
       if (pausedAt.current !== null) return;
       const current = latestRef.current;
@@ -1236,7 +1350,7 @@ export const useGameLogic = (config, { autoplay = false, suspendAutoplay = false
     tick();
     const timer = setInterval(tick, 1000);
     return () => clearInterval(timer);
-  }, [gameStartTime, turnStartTime, gamePhase, turnSubPhase, territories, currentPlayer, playerArmies, reinforcementsAvailable, adjacencyMap, setupRules, openingPhase, paused, autoplay]);
+  }, [config?.training, gameStartTime, turnStartTime, gamePhase, turnSubPhase, territories, currentPlayer, playerArmies, reinforcementsAvailable, adjacencyMap, setupRules, openingPhase, paused, autoplay]);
 
   const awaitingPlacement = playerMustPlace({
     territories,
@@ -1284,7 +1398,8 @@ export const useGameLogic = (config, { autoplay = false, suspendAutoplay = false
       territories,
       visualHexes,
       routes: config?.initialMapData?.routes,
-      supply: config?.supplyDrops ? supply : null,
+      supply: config?.supplyDrops || setupRules.headquarters ? supply : null,
+      supplyDropsEnabled: !!config?.supplyDrops,
       hasSupplyTarget: config?.supplyDrops && gamePhase === PHASES.GAME_LOOP
         && supplyTargets(supply, territories, adjacencyMap).length > 0,
       currentPlayer,
@@ -1295,6 +1410,9 @@ export const useGameLogic = (config, { autoplay = false, suspendAutoplay = false
       playerArmies,
       reinforcementsAvailable,
       reinforcementBreakdown,
+      builtThisTurn: builtThisTurn.current,
+      reinforcementForecast: gamePhase === PHASES.GAME_LOOP
+        ? reinforcementTotals(humanPlayerId, latestRef.current, raceStateRef.current) : null,
       roundStats,
       humanPlayerId,
       playerProfiles,
@@ -1312,17 +1430,61 @@ export const useGameLogic = (config, { autoplay = false, suspendAutoplay = false
       commandScore,
       winnerId,
       pendingTransfer,
+      trainingOpeningCamp,
+      trainingNotice,
       commandPosts: setupRules.commandPosts
     },
     actions: {
       handleTerritoryClick,
       confirmHeadquarters: () => confirmHeadquarters(),
+      buildTerritoryUpgrade: (id, kind) => {
+        const s = latestRef.current;
+        const territory = s.territories.find(t => t.id === id);
+        const upgrade = TERRITORY_UPGRADES[kind];
+        if (pausedAt.current !== null || s.trainingNotice || !upgrade
+          || s.currentPlayer !== s.humanPlayerId || territory?.owner !== s.humanPlayerId
+          || s.gamePhase !== PHASES.GAME_LOOP || s.turnSubPhase !== SUB_PHASES.REINFORCE
+          || upgradeBlock(territory, upgrade, builtThisTurn.current)) return;
+        builtThisTurn.current = true;
+        const next = s.territories.map(t => t.id === id
+          ? { ...t, units: t.units - upgrade.cost, upgrade: kind, watchtowerReady: false } : t);
+        setTerritories(next);
+        commit({ territories: next });
+        pushLog('Built a ' + upgrade.name + ' on ' + territory.name + '.');
+      },
       pause,
       resume,
       nextPhase,
       confirmTransfer,
       cancelTransfer,
-      callSupplyDrop: () => callSupplyDrop(humanPlayerId)
+      useHQAbility: () => useHQAbility(humanPlayerId),
+      advancePracticeRound,
+      acknowledgePracticeNotice: () => {
+        const s = latestRef.current;
+        if (!config?.training || pausedAt.current !== null || !s.trainingNotice) return;
+        updateTrainingNotice(null);
+      },
+      rollPracticeDefense: () => {
+        const s = latestRef.current;
+        if (!config?.training || pausedAt.current !== null || s.currentPlayer === s.humanPlayerId
+          || s.trainingNotice || roundRef.current.battles > 0) return;
+        const hq = s.territories.find(t => t.owner === s.humanPlayerId && t.isHeadquarters);
+        const crown = s.territories.find(t => t.owner === s.currentPlayer && t.isCommandPost);
+        if (hq && crown) handleAttack(crown.id, hq.id, s.currentPlayer);
+      },
+      startPracticeOpening: (name, raceId) => {
+        const s = latestRef.current;
+        if (!config?.training || s.gamePhase !== PHASES.SETUP_SELECTION || s.currentPlayer !== s.humanPlayerId
+          || !s.territories.every(t => t.owner === 0)) return;
+        const profile = s.playerProfiles[s.humanPlayerId];
+        const race = RACES.find(r => r.id === raceId && PRACTICE_RACE_IDS.includes(r.id));
+        if (profile && race && name) {
+          const profiles = { ...s.playerProfiles, [s.humanPlayerId]: { ...profile, name, race } };
+          setPlayerProfiles(profiles);
+          commit({ playerProfiles: profiles });
+        }
+        beginSetupTurn(s.playerIds[0]);
+      }
     }
   };
 };

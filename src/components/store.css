@@ -134,3 +134,6 @@
   .store-grid { grid-template-columns: repeat(auto-fill, minmax(130px, 1fr)); }
   .store-card-art { height: 94px; }
 }
+.store-hq-emblem { display: grid; place-items: center; gap: 3px; color: var(--item-accent, #e7c681); font-size: 16px; font-weight: 750; }
+.store-hq-emblem strong { font-size: 33px; line-height: 1; }
+.store-hq-preview { position: absolute; z-index: 2; top: 10px; right: 10px; background: #10191e; border: 1px solid currentColor; border-radius: 7px; padding: 5px 9px; font-weight: 750; pointer-events: none; }

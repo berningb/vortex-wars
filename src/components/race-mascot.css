@@ -1,0 +1,19 @@
+.race-mascot {
+  display: block;
+  flex: 0 0 auto;
+  width: var(--mascot-size, 86px);
+  aspect-ratio: 1;
+  background: url('/race-mascots.png') no-repeat;
+  background-size: 400% 400%;
+}
+.race-mascot-animated {
+  animation: mascot-breathe 4.5s ease-in-out infinite;
+  transform-origin: center 82%;
+}
+@keyframes mascot-breathe {
+  0%, 100% { transform: scale(1); }
+  50% { transform: scale(1.025); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .race-mascot-animated { animation: none; }
+}

@@ -1,6 +1,7 @@
 import React, { createContext, useCallback, useContext, useEffect, useMemo, useState } from 'react';
 import { signOutGoogle } from '../firebase';
 import { BACKGROUNDS, FREE_RACES, RACE_PRICES, SHAPES, TITLES } from './catalog';
+import { HQ_ABILITIES, HQ_AIRDROP } from '../utils/hqAbilities';
 import { TERRITORY_SKINS } from '../constants/skins';
 
 const STORAGE_KEY = 'vw-accounts';
@@ -14,6 +15,7 @@ const emptyOwned = () => ({
   shapes: SHAPES.filter(item => item.price === 0).map(item => item.id),
   backgrounds: BACKGROUNDS.filter(item => item.price === 0).map(item => item.id),
   races: [...FREE_RACES],
+  hqAbilities: HQ_ABILITIES.filter(item => item.price === 0).map(item => item.id),
   territories: TERRITORY_SKINS.filter(item => item.price === 0).map(item => item.id)
 });
 
@@ -22,6 +24,7 @@ function createProfile(identity) {
     id: identity.id,
     provider: identity.provider,
     name: identity.name,
+    tutorialOffered: false,
     email: identity.email || '',
     picture: identity.picture || '',
     gold: 0,
@@ -31,7 +34,8 @@ function createProfile(identity) {
       title: 'title-recruit',
       shape: 'shape-circle',
       background: 'bg-standard',
-      territory: 'territory-default'
+      territory: 'territory-default',
+      hqAbility: HQ_AIRDROP
     }
   };
 }
@@ -43,6 +47,7 @@ function normalize(profile) {
     shapes: [...new Set([...(profile.owned?.shapes || []), ...fresh.shapes])],
     backgrounds: [...new Set([...(profile.owned?.backgrounds || []), ...fresh.backgrounds])],
     races: [...new Set([...(profile.owned?.races || []), ...fresh.races])],
+    hqAbilities: [...new Set([...(profile.owned?.hqAbilities || []), ...fresh.hqAbilities])],
     territories: [...new Set([...(profile.owned?.territories || []), ...fresh.territories])]
   };
   const unlockAll = profile.unlockAll === true || profile.provider === 'google' || profile.id === 'guest';
@@ -53,10 +58,12 @@ function normalize(profile) {
     title: keep(owned.titles, TITLES, profile.equipped?.title, 'title-recruit'),
     shape: keep(owned.shapes, SHAPES, profile.equipped?.shape, 'shape-circle'),
     background: keep(owned.backgrounds, BACKGROUNDS, profile.equipped?.background, 'bg-standard'),
-    territory: keep(owned.territories, TERRITORY_SKINS, profile.equipped?.territory, 'territory-default')
+    territory: keep(owned.territories, TERRITORY_SKINS, profile.equipped?.territory, 'territory-default'),
+    hqAbility: owned.hqAbilities.includes(profile.equipped?.hqAbility) ? profile.equipped.hqAbility : HQ_AIRDROP
   };
   return {
     ...profile,
+    tutorialOffered: profile.tutorialOffered !== false,
     gold: Math.max(0, Number(profile.gold) || 0),
     unlockAll,
     owned,
@@ -114,11 +121,9 @@ export function AccountProvider({ children }) {
     const accounts = readAccounts();
     const existing = accounts[identity.id] ? normalize(accounts[identity.id]) : createProfile(identity);
     if (identity.provider === 'google') {
-      existing.name = identity.name;
+      if (!existing.customName) existing.name = identity.name;
       existing.email = identity.email || '';
       existing.picture = identity.picture || '';
-    } else if (identity.name) {
-      existing.name = identity.name;
     }
     persist(existing);
   }, [persist]);
@@ -143,7 +148,15 @@ export function AccountProvider({ children }) {
   const setName = useCallback((name) => {
     const trimmed = name.trim();
     if (!trimmed) return;
-    update(profile => ({ ...profile, name: trimmed }));
+    update(profile => ({ ...profile, name: trimmed, customName: true }));
+  }, [update]);
+
+  const markTutorialOffered = useCallback(() => {
+    update(profile => profile.tutorialOffered ? profile : { ...profile, tutorialOffered: true });
+  }, [update]);
+
+  const setPracticeRace = useCallback((practiceRace) => {
+    update(profile => ({ ...profile, practiceRace }));
   }, [update]);
 
   const buy = useCallback((item) => {
@@ -158,6 +171,7 @@ export function AccountProvider({ children }) {
       if (item.slot === 'shapes') equipped.shape = item.id;
       if (item.slot === 'backgrounds') equipped.background = item.id;
       if (item.slot === 'territories') equipped.territory = item.id;
+      if (item.slot === 'hqAbilities') equipped.hqAbility = item.id;
       return { ...profile, gold: profile.gold - item.price, owned, equipped };
     });
     return bought;
@@ -165,12 +179,13 @@ export function AccountProvider({ children }) {
 
   const equip = useCallback((item) => {
     update(profile => {
-      if (!profile.unlockAll && !profile.owned[item.slot]?.includes(item.id)) return profile;
+      if ((item.slot === 'hqAbilities' || !profile.unlockAll) && !profile.owned[item.slot]?.includes(item.id)) return profile;
       const equipped = { ...profile.equipped };
       if (item.slot === 'titles') equipped.title = item.id;
       if (item.slot === 'shapes') equipped.shape = item.id;
       if (item.slot === 'backgrounds') equipped.background = item.id;
       if (item.slot === 'territories') equipped.territory = item.id;
+      if (item.slot === 'hqAbilities') equipped.hqAbility = item.id;
       return { ...profile, equipped };
     });
   }, [update]);
@@ -191,11 +206,13 @@ export function AccountProvider({ children }) {
     signIn,
     signOut,
     setName,
+    markTutorialOffered,
+    setPracticeRace,
     buy,
     equip,
     awardVictory,
     ownsRace: (raceId) => !!account?.unlockAll || !RACE_PRICES[raceId] || !!account?.owned.races.includes(raceId)
-  }), [account, ready, signIn, signOut, setName, buy, equip, awardVictory]);
+  }), [account, ready, signIn, signOut, setName, markTutorialOffered, setPracticeRace, buy, equip, awardVictory]);
 
   return <AccountContext.Provider value={value}>{children}</AccountContext.Provider>;
 }

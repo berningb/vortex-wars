@@ -72,6 +72,11 @@ function DemoMatch({ onFinish }) {
 export default function MainMenu({ onNavigate }) {
   const [match, setMatch] = useState(0);
   const { account, signIn, signOut } = useAccount();
+  const signInGuest = () => signIn({ id: 'guest', provider: 'guest', name: 'Guest' });
+  const startPractice = () => {
+    if (!account) signInGuest();
+    onNavigate('TUTORIAL');
+  };
   return (
     <main className="front-shell title-screen">
       <DemoMatch key={match} onFinish={() => setMatch(number => number + 1)} />
@@ -97,13 +102,10 @@ export default function MainMenu({ onNavigate }) {
           ) : (
             <>
               <div className="title-play"><GoogleSignIn onCredential={signIn} /></div>
-              <button className="front-button front-primary title-play" onClick={() => signIn({
-                id: 'guest',
-                provider: 'guest',
-                name: 'Guest'
-              })}>Continue as guest</button>
+              <button className="front-button front-primary title-play" onClick={signInGuest}>Continue as guest</button>
             </>
           )}
+          <button className="front-button" onClick={startPractice}>Tutorial</button>
           <button className="front-button" onClick={() => onNavigate('MAP_EDITOR')}>Map Workshop</button>
           <button className="front-button title-settings" onClick={() => onNavigate('SETTINGS')}>Settings</button>
           {account && <button className="front-button title-settings" onClick={signOut}>Sign out</button>}

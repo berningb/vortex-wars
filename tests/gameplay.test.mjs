@@ -642,15 +642,15 @@ test('HQ drops are limited to one call per cooldown and pay the territory holder
   }));
   reset({ initialMapData, supplyDrops: true, demoStartInCombat: true }, { autoplay: true });
   act('pause');
-  act('callSupplyDrop');
+  act('useHQAbility');
   assert.equal(state().supply.drops.length, 0);
   act('resume');
-  act('callSupplyDrop');
-  act('callSupplyDrop');
+  act('useHQAbility');
+  act('useHQAbility');
   assert.equal(state().supply.drops.length, 1);
   assert.equal(state().supply.hqReady[1], 6);
   const [drop] = state().supply.drops;
-  assert.deepEqual(drop, { territoryId: 2, dueRound: 2, armies: 5, commander: 1 });
+  assert.deepEqual(drop, { territoryId: 2, dueRound: 2, armies: 10, commander: 1 });
   act('nextPhase');
   advanceUntil(() => state().supply.round === 2);
   assert.equal(state().supply.drops.length, 1);
@@ -658,7 +658,7 @@ test('HQ drops are limited to one call per cooldown and pay the territory holder
   act('nextPhase');
   advanceUntil(() => state().supply.round === 3);
   assert.equal(state().supply.drops.length, 0);
-  assert.ok(state().combatLog.some(entry => entry.msg.includes('secured +5 armies at Territory 3')));
+  assert.ok(state().combatLog.some(entry => entry.msg.includes('secured +10 armies at Territory 3')));
 });
 
 test('a captured drop goes to the new owner and an unowned or future drop does not pay early', async () => {
@@ -841,4 +841,182 @@ test('human fortify previews one army, allows cancel, and only transfers the con
   assert.equal(state().currentPlayer, 2);
   act('confirmTransfer', 3);
   assert.equal(state().territories[0].units, initial[0].units + 3);
+});
+
+test('guided practice demonstrates Muster, one airdrop, and victory', async () => {
+  const { TRAINING_CONFIG, practiceLesson } = await import('../src/maps/training.js');
+  for (const [campId, keepGarrison, raceId] of [
+    [0, true, 'human'], [4, false, 'celestial'], [0, true, 'cyborg'], [4, false, 'swarm']
+  ]) {
+    Math.random = () => campId === 0 ? .99 : .01;
+    reset(TRAINING_CONFIG);
+    const lesson = () => practiceLesson(state(), true);
+    const follow = () => {
+      assert.ok(Number.isInteger(lesson().target));
+      act('handleTerritoryClick', lesson().target);
+    };
+    assert.equal(practiceLesson(state(), false).step, 0);
+    assert.equal(state().humanPlayerId, 2);
+    assert.equal(state().visualHexes.length, 61);
+    assert.ok(state().territories.every(t => t.owner === 0 && t.units === 0));
+    const bluePicks = campId === 0 ? [4, 5, 6, 8, 2] : [0, 1, 3, 7, 2];
+    const redPicks = campId === 0 ? [0, 1, 3, 7] : [4, 5, 6, 8];
+    act('startPracticeOpening', 'Mira Storm', raceId);
+    assert.equal(state().playerProfiles[2].name, 'Mira Storm');
+    assert.equal(state().playerProfiles[2].race.id, raceId);
+    for (let turn = 0; turn < bluePicks.length; turn++) {
+      assert.equal(state().currentPlayer, 1);
+      assert.equal(lesson().action, 'blue-claim');
+      assert.equal(lesson().highlight, bluePicks[turn]);
+      assert.equal(state().territories.filter(t => t.owner === 1).length, turn);
+      assert.equal(state().territories.find(t => t.id === 2).owner, 0);
+      advance(800);
+      assert.equal(state().territories.filter(t => t.owner === 1).length, turn + 1);
+      assert.equal(lesson().rivalName, state().territories.find(t => t.id === bluePicks[turn]).name);
+      const blueCard = lesson().title;
+      advance(10000);
+      assert.equal(lesson().title, blueCard);
+      if (turn === bluePicks.length - 1) {
+        assert.equal(practiceLesson(state(), true, false).action, 'reveal-post');
+        assert.equal(lesson().rivalLine, 'The center is mine!');
+        assert.equal(state().territories.find(t => t.id === 2).owner, 1);
+      }
+      if (turn === bluePicks.length - 1) act('acknowledgePracticeNotice');
+      if (turn < redPicks.length) {
+        assert.equal(state().currentPlayer, 2);
+        const redPick = redPicks[turn];
+        if (turn === 0) {
+          assert.deepEqual(lesson().targets, [redPick]);
+          assert.equal(lesson().terrain, 'plains');
+          act('handleTerritoryClick', redPicks[1]);
+          assert.equal(state().territories.find(t => t.id === redPicks[1]).owner, 0);
+          act('handleTerritoryClick', redPick);
+        } else {
+          assert.equal(lesson().target, redPick);
+          assert.equal(lesson().terrain, ['plains', 'forest', 'hills', 'farmland'][turn]);
+          follow();
+        }
+        assert.equal(state().territories.find(t => t.id === redPick).units, 1);
+      }
+    }
+    assert.equal(state().territories.find(t => t.id === 2).owner, 1);
+    assert.equal(state().territories.find(t => t.id === 2).units, 1);
+    assert.equal(state().territories.filter(t => t.owner === 0).length, 0);
+    assert.equal(practiceLesson(state(), true, false).action, 'reveal-post');
+    assert.equal(lesson().step, 2);
+    assert.equal(lesson().target, campId);
+    follow();
+    act('confirmHeadquarters');
+    for (let i = 0; i < 3; i++) follow();
+    assert.equal(state().territories.find(t => t.id === campId).units, 4);
+    assert.equal(state().currentPlayer, 1);
+    const blueUnits = () => state().territories.filter(t => t.owner === 1).reduce((sum, t) => sum + t.units, 0);
+    const beforeReinforcing = blueUnits();
+    assert.equal(lesson().action, 'acknowledge');
+    advance(10000);
+    assert.equal(blueUnits(), beforeReinforcing);
+    const blueHq = state().territories.find(t => t.owner === 1 && t.isHeadquarters);
+    act('acknowledgePracticeNotice');
+    advanceUntil(() => state().trainingNotice?.kind === 'hq-muster');
+    assert.equal(state().territories.find(t => t.id === blueHq.id).units, blueHq.units + 3);
+    assert.equal(state().supply.drops.length, 0);
+    act('acknowledgePracticeNotice');
+    advanceUntil(() => lesson().action === 'roll-defense');
+    assert.ok(blueUnits() > beforeReinforcing);
+    assert.equal(state().territories.find(t => t.id === 2).units, 3);
+    act('rollPracticeDefense');
+    assert.equal(state().lastCombatResult.attacker, 1);
+    assert.equal(state().lastCombatResult.defender, 2);
+    assert.equal(state().lastCombatResult.attLoss, 1);
+    assert.equal(state().lastCombatResult.defLoss, 0);
+    assert.equal(state().territories.find(t => t.id === campId).units, 4);
+    assert.equal(lesson().action, 'acknowledge');
+    advance(10000);
+    assert.equal(state().roundStats.battles, 1);
+    act('acknowledgePracticeNotice');
+    advanceUntil(() => state().roundStats.battles === 2);
+    assert.equal(state().territories.find(t => t.id === 2).units, 1);
+    assert.equal(state().territories.find(t => t.id === campId).units, 4);
+    act('acknowledgePracticeNotice');
+    advanceUntil(() => state().turnSubPhase === 'SPOILS');
+    assert.equal(state().reinforcementsAvailable, 2);
+    advance(10000);
+    assert.equal(state().reinforcementsAvailable, 2);
+    act('acknowledgePracticeNotice');
+    advanceUntil(() => state().currentPlayer === 2);
+    assert.equal(state().reinforcementBreakdown.total, state().reinforcementsAvailable);
+    assert.equal(state().territories.find(t => t.id === 2).units, 3);
+    assert.equal(lesson().step, 3);
+    const depotSite = redPicks[1];
+    assert.equal(state().territories.find(t => t.id === depotSite).units, 4);
+    act('buildTerritoryUpgrade', depotSite, 'depot');
+    assert.equal(state().territories.find(t => t.id === depotSite).units, 1);
+    assert.equal(state().territories.find(t => t.id === depotSite).upgrade, 'depot');
+    assert.equal(state().reinforcementForecast.depotBonus, 1);
+    while (state().turnSubPhase === 'REINFORCE') follow();
+    assert.equal(lesson().step, 4);
+    follow();
+    follow();
+    assert.equal(state().lastCombatResult.conquest, false);
+    assert.equal(state().lastCombatResult.attLoss, 1);
+    assert.equal(state().lastCombatResult.defLoss, 1);
+    follow();
+    follow();
+    assert.equal(lesson().step, 5);
+    assert.equal(state().territories.find(t => t.id === 2).owner, 2);
+    assert.equal(state().lastCombatResult.conquest, true);
+    assert.equal(state().roundStats.conquests, 1);
+    const split = state().pendingTransfer;
+    act('confirmTransfer', keepGarrison ? split.minAdvance : split.maxAdvance);
+    assert.equal(lesson().action, 'call-drop');
+    assert.equal(state().supply.drops.length, 0);
+    act('useHQAbility');
+    assert.equal(state().supply.drops.length, 1);
+    assert.equal(lesson().title, 'Your HQ airdrop landed');
+    act('acknowledgePracticeNotice');
+    assert.equal(state().supply.drops.length, 1);
+    const hqDrop = state().supply.drops.find(drop => drop.commander === state().humanPlayerId);
+    assert.equal(hqDrop.dueRound, 2);
+    assert.ok(state().territories.find(t => t.id === lesson().target).units > 1);
+    follow();
+    follow();
+    assert.equal(state().pendingTransfer.kind, 'fortify');
+    act('confirmTransfer', 1);
+    assert.equal(lesson().step, 8);
+    const postUnits = state().territories.find(t => t.id === 2).units;
+    follow();
+    assert.equal(state().territories.find(t => t.id === 2).units, postUnits + 1);
+    const depotUnits = state().territories.find(t => t.id === depotSite).units;
+    follow();
+    assert.equal(lesson().step, 9);
+    assert.equal(state().territories.find(t => t.id === 2).units, postUnits + 2);
+    assert.equal(state().commandScore[2], 1);
+    assert.equal(state().territories.find(t => t.id === depotSite).units, depotUnits + 1);
+    assert.equal(state().supply.round, 2);
+    const hqUnits = state().territories.find(t => t.id === hqDrop.territoryId).units;
+    act('advancePracticeRound');
+    assert.equal(state().territories.find(t => t.id === hqDrop.territoryId).units, hqUnits + 10 + Number(hqDrop.territoryId === depotSite));
+    assert.equal(lesson().action, 'hold-post');
+    for (const points of [3, 4, 5]) {
+      act('advancePracticeRound');
+      assert.equal(state().commandScore[2], points);
+      assert.equal(state().supply.drops.length, 0);
+    }
+    assert.equal(state().winnerId, 2);
+    assert.equal(state().gamePhase, 'GAME_OVER');
+    assert.equal(lesson().step, 10);
+    advance(60000);
+    assert.equal(lesson().step, 10);
+  }
+});
+
+test('equipped Muster supplies the HQ once per cooldown even with airdrops disabled', () => {
+  const initialMapData = line(4, id => ({ owner: id < 2 ? 1 : 2, units: id === 0 ? 40 : 2, isHeadquarters: id === 0 }));
+  reset({ initialMapData, demoStartInCombat: true, hqAbility: 'hq-muster' }, { autoplay: true });
+  act('useHQAbility');
+  assert.equal(state().territories[0].units, 43);
+  assert.equal(state().supply.drops.length, 0);
+  assert.equal(state().supply.hqReady[1], 6);
+  act('useHQAbility');
+  assert.equal(state().territories[0].units, 43);
 });

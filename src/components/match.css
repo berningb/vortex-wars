@@ -182,3 +182,211 @@
 .advance-allocation span { font-size: 13px; color: var(--muted); }
 .advance-allocation strong { display: block; font-size: 24px; color: var(--accent); }
 .advance-allocation span:last-child { text-align: right; }
+.match-board-stage { width: 100%; height: 100%; position: relative; min-width: 0; min-height: 0; }
+.match-training .match-body { grid-template-columns: minmax(0, 1fr); }
+.match-training .match-map {
+  display: grid;
+  grid-template-columns: minmax(0, 900px) clamp(290px, 32vw, 448px);
+  align-items: center;
+  justify-content: center;
+  gap: clamp(12px, 2vw, 32px);
+  padding-inline: clamp(14px, 2.5vw, 38px);
+}
+.training-card {
+  position: relative;
+  z-index: 2;
+  display: grid;
+  gap: 16px;
+  max-height: calc(100% - 20px);
+  overflow: auto;
+  padding: clamp(16px, 2vw, 24px);
+  border: 1px solid #607773;
+  border-top: 3px solid #a9d6af;
+  border-radius: 20px;
+  color: #fff3dc;
+  background: linear-gradient(155deg, #223337, #19272c 75%);
+  box-shadow: 0 16px 48px #0006;
+}
+.training-dialogue {
+  display: flex;
+  align-items: flex-start;
+  gap: 9px;
+}
+.training-dialogue-blue { --bubble-color: #253c53; }
+.training-dialogue-player {
+  --bubble-color: #382b30;
+  flex-direction: row-reverse;
+}
+.training-bubble {
+  min-width: 0;
+  flex: 1;
+  max-width: 82%;
+  padding: 9px 12px;
+  border-radius: 4px 14px 14px 14px;
+  background: var(--bubble-color);
+  overflow-wrap: anywhere;
+  animation: training-speech .3s ease-out both;
+}
+.training-dialogue-player .training-bubble { border-radius: 14px 4px 14px 14px; }
+.training-dialogue-blue .training-bubble { color: #d5edff; }
+
+.training-target { display: flex; align-items: center; gap: 7px; color: #ffe4a6; font-size: 13px; font-weight: 650; }
+.training-target span { width: 8px; height: 8px; border: 1px solid #ffe4a6; transform: rotate(45deg); box-shadow: 0 0 8px #ffe4a6; }
+.training-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+.training-action { min-height: 44px; }
+.training-action:not(:disabled) { box-shadow: 0 0 0 2px #1b292d, 0 0 0 3px #ffe4a6; }
+.training-outline, .training-crate-halo { filter: drop-shadow(0 0 5px #fbd781); }
+.territory-outline.training-target-glow {
+  fill: #ffd532;
+  fill-opacity: .64;
+  stroke: #fff0a1;
+  animation: training-target-breathe 1.9s ease-in-out infinite;
+}
+@keyframes training-target-breathe {
+  0%, 100% { fill-opacity: .48; filter: drop-shadow(0 0 3px #eab829); }
+  50% { fill-opacity: .82; filter: drop-shadow(0 0 10px #ffde69); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .territory-outline.training-target-glow { animation: none; }
+}
+@media (max-width: 720px) {
+  .match-training .match-map {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: minmax(0, 1fr) auto;
+    gap: 5px;
+    padding: 0 8px 8px;
+  }
+  .training-card { max-height: 42dvh; padding: 10px; gap: 8px; }
+}
+.training-post-land { transform-box: fill-box; transform-origin: bottom center; animation: training-post-land .75s cubic-bezier(.23,.8,.27,1) both; }
+.training-post-impact { transform-box: fill-box; transform-origin: center; animation: training-post-impact .5s .46s ease-out both; }
+@keyframes training-post-land {
+  0% { opacity: 0; transform: translateY(-140%) scale(1.65); }
+  20% { opacity: 1; }
+  66% { transform: translateY(0) scale(1.17, .83); filter: drop-shadow(0 0 5px #ffdb7a); }
+  100% { transform: translateY(0) scale(1); }
+}
+@keyframes training-post-impact {
+  from { opacity: .8; transform: scale(.55); }
+  to { opacity: 0; transform: scale(2.8); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .training-post-land { animation: none; }
+  .training-post-impact { display: none; }
+}
+.board-reinforcements {
+  position: absolute;
+  z-index: 10;
+  left: 12px;
+  bottom: 12px;
+  width: min(236px, calc(100% - 98px));
+  padding: 7px 10px;
+  color: #eee9dd;
+  background: #141f25f5;
+  border: 1px solid #51645f;
+  border-radius: 8px;
+  box-shadow: 0 5px 18px #0004;
+  font-size: 12px;
+}
+.board-reinforcements summary { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 4px 10px; cursor: pointer; list-style: none; }
+.board-reinforcements summary::-webkit-details-marker { display: none; }
+.board-reinforcements summary span::before { content: '+'; margin-right: 5px; color: #a8cfb7; }
+.board-reinforcements[open] summary span::before { content: '-'; }
+.board-reinforcements summary strong { color: #f4d38e; }
+.board-reinforcements dl { margin-top: 7px; padding-top: 5px; border-top: 1px solid #465453; }
+.board-reinforcements dl div { display: flex; justify-content: space-between; gap: 6px; padding: 2px 0; }
+.board-reinforcements p { margin-top: 5px; color: #bbc5bf; font-size: 11px; }
+.training-terrain { padding: 8px 10px; background: #122126; border: 1px solid #486259; border-radius: 8px; }
+.training-terrain strong { display: flex; gap: 7px; align-items: center; color: #c6e0ca; }
+.training-terrain i { width: 11px; height: 11px; border: 1px solid #b8c3a5; border-radius: 3px; }
+.training-terrain p { font-size: 12px; color: #eee9dd; margin-top: 3px; }
+.training-mascot { --mascot-size: clamp(40px, 5vw, 56px); flex: none; animation: mascot-greeting .4s ease-out both; }
+.training-mascot .race-mascot { filter: drop-shadow(0 4px 4px #0008); }
+.training-dialogue-blue .training-mascot { scale: -1 1; }
+.training-mascot-rival .race-mascot { filter: hue-rotate(235deg) drop-shadow(0 4px 4px #0008); }
+@keyframes mascot-greeting {
+  from { opacity: .6; transform: translateY(5px) scale(.94); }
+  to { opacity: 1; transform: translateY(0) scale(1); }
+}
+@media (max-width: 720px) {
+  .training-mascot { --mascot-size: 40px; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .training-mascot { animation: none; }
+}
+
+.training-tap {
+  justify-self: start;
+  padding: 4px 0;
+  border: 0;
+  background: transparent;
+  color: #ffe4a6;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.training-mascot, .commander summary > .race-mascot {
+  border-bottom: 3px solid var(--owner);
+  border-radius: 6px;
+  background-color: color-mix(in srgb, var(--owner) 19%, transparent);
+}
+.commander summary > .race-mascot { --mascot-size: 44px; }
+
+@keyframes training-speech { from { opacity: 0; } to { opacity: 1; } }
+@media (prefers-reduced-motion: reduce) {
+  .training-bubble { animation: none; }
+}
+
+.territory-wheel-backdrop { position: fixed; inset: 0; z-index: 20; }
+.territory-wheel {
+  position: fixed;
+  width: 256px;
+  min-height: 256px;
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  align-content: center;
+  gap: 6px;
+  padding: 12px;
+  border-radius: 50% 50% 32% 32% / 30% 30% 24% 24%;
+  border: 1px solid #b99b62;
+  background: #17262def;
+  box-shadow: 0 12px 32px #0009;
+  color: #fff3dc;
+}
+.territory-wheel-info { grid-column: 1 / -1; text-align: center; padding: 0 8px 8px; }
+.territory-wheel-info p { margin: 4px 0; font-size: 12px; color: #d2dedc; }
+.territory-wheel-info button { float: right; min-width: 28px; padding: 3px; }
+.territory-wheel button span, .territory-wheel button small { display: block; margin-top: 4px; }
+.territory-wheel button small { font-size: 10px; }
+.territory-wheel-hq { grid-column: 1 / -1; border-radius: 8px 8px 24px 24px; }
+.territory-wheel-depot { border-radius: 8px 8px 8px 24px; }
+.territory-wheel-watchtower { border-radius: 8px 8px 24px 8px; }
+
+.training-card-heading { color: #c2dccd; font-size: 12px; font-weight: 750; }
+.training-messages, .training-name-form { display: grid; gap: 10px; }
+.training-bubble { font-size: 14px; line-height: 1.45; }
+.training-speaker { font-size: 12px; font-weight: 750; margin-bottom: 4px; color: #f5e9d6; }
+.training-name-form input {
+  min-height: 40px;
+  padding: 7px 10px;
+  background: #14252b;
+  color: #fff3dc;
+  border: 1px solid #607773;
+  border-radius: 7px;
+}
+.training-name-form [role="alert"] { color: #ffb4a7; font-size: 13px; }
+.training-races { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); border: 0; padding: 0; gap: 7px; }
+.training-races legend { margin-bottom: 8px; }
+.training-races label {
+  --mascot-size: 32px;
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px;
+  border: 1px solid #607773;
+  border-radius: 7px;
+  padding: 5px;
+  font-size: 13px;
+  cursor: pointer;
+}
+.training-races label:has(:checked) { border-color: #e9c682; background: #393326; }

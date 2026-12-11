@@ -1,4 +1,4 @@
-﻿export const HQ_DROP_COOLDOWN = 5;
+﻿import { getHQAbility } from './hqAbilities.js';
 
 export function newSupplyState() {
   return { round: 1, drops: [], hqReady: {} };
@@ -13,14 +13,14 @@ export function supplyTargets(supply, territories, adjacency) {
   );
 }
 
-export function createDrop(supply, territories, adjacency, commander = null) {
+export function createDrop(supply, territories, adjacency, commander = null, preferredId) {
   const targets = supplyTargets(supply, territories, adjacency);
   if (!targets.length) return null;
-  const target = targets[Math.floor(Math.random() * targets.length)];
+  const target = targets.find(t => t.id === preferredId) || targets[Math.floor(Math.random() * targets.length)];
   return {
     territoryId: target.id,
     dueRound: supply.round + Number(commander !== null),
-    armies: commander === null ? 3 : 5,
+    armies: commander === null ? 3 : getHQAbility().armies,
     commander
   };
 }

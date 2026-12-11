@@ -277,3 +277,13 @@
 }
 .setup-terrain-key { flex-wrap: wrap; right: 12px; width: fit-content; }
 .route-key-mark { min-width: 1em; text-align: center; }
+.setup-race .race-mascot { --mascot-size: 64px; }
+
+.profile-settings {
+  width: min(100%, 460px);
+  margin: 0 auto;
+  padding: clamp(20px, 5vw, 48px);
+  color: #fff3dc;
+}
+.profile-settings h1 { margin: 24px 0; font-size: 2rem; font-weight: 750; }
+.profile-settings .training-name-form { max-width: 340px; }

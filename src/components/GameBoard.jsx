@@ -7,6 +7,29 @@ import { seaRoutes } from '../utils/mapRoutes';
 import TerrainArtwork from './TerrainArtwork';
 import ArmyBadge from './ArmyBadge';
 
+function AttackTrail({ source, target, hexSize }) {
+  if (!source || !target) return null;
+  const x1 = hexSize * Math.sqrt(3) * (source.q + source.r / 2);
+  const y1 = hexSize * 1.5 * source.r;
+  const dx = hexSize * Math.sqrt(3) * (target.q - source.q + (target.r - source.r) / 2);
+  const dy = hexSize * 1.5 * (target.r - source.r);
+  const length = Math.hypot(dx, dy);
+  if (!length) return null;
+  const inset = Math.min(length * .24, hexSize * .62);
+  const end = length - inset;
+  const arrow = Math.min(hexSize * .25, (end - inset) * .35);
+  const line = 'M' + inset + ' 0H' + end;
+  const angle = Math.atan2(dy, dx) * 180 / Math.PI;
+  return (
+    <g className="territory-attack-trail" transform={'translate(' + x1 + ' ' + y1 + ') rotate(' + angle + ')'}>
+      <path d={line} className="attack-route-shadow" pathLength="1" />
+      <path d={line} className="attack-route-light" pathLength="1" />
+      <path d={'M' + (end - arrow) + ' ' + (-arrow * .62) + 'L' + end + ' 0L' + (end - arrow) + ' ' + (arrow * .62)}
+        className="attack-route-tip" />
+    </g>
+  );
+}
+
 function makeTerritoryPaths(edges) {
   const boundaries = new Map();
   const vertex = (x, y) => `${Math.round(x * 1e5) / 1e5},${Math.round(y * 1e5) / 1e5}`;
@@ -42,8 +65,9 @@ function makeTerritoryPaths(edges) {
   }));
 }
 
-const GameBoard = ({ gameState, onHexClick, onInspectTerritory, playerColorMap, mapSize, combatHighlight, decorative = false, showTerrain = false }) => {
+const GameBoard = ({ gameState, onHexClick, onInspectTerritory, onTerritoryMenu, menuTerritoryId, playerColorMap, mapSize, combatHighlight, combatPreview, decorative = false, showTerrain = false, trainingTargets, trainingHighlight, revealTrainingPost = false, hideTrainingPost = false, fitZoom = 1 }) => {
   const { visualHexes, territories, selectedTerritoryId, playerProfiles, routes, supply } = gameState;
+  const shownAttack = combatHighlight || combatPreview;
   const containerRef = useRef(null);
   const boardId = useId().replace(/:/g, '');
   
@@ -52,7 +76,7 @@ const GameBoard = ({ gameState, onHexClick, onInspectTerritory, playerColorMap, 
   const [hexSize, setHexSize] = useState(3);
   
   // Zoom & Pan State
-  const [zoom, setZoom] = useState(1);
+  const [zoom, setZoom] = useState(fitZoom);
   const [pan, setPan] = useState({ x: 0, y: 0 });
   const [isDragging, setIsDragging] = useState(false);
   const drag = useRef(null);
@@ -205,7 +229,7 @@ const GameBoard = ({ gameState, onHexClick, onInspectTerritory, playerColorMap, 
               viewBoxWidth > 0 && viewBoxHeight > 0) {
               setBaseViewBox({ x: viewBoxX, y: viewBoxY, w: viewBoxWidth, h: viewBoxHeight });
               // Reset zoom/pan on map change
-              setZoom(1);
+              setZoom(fitZoom);
               setPan({ x: 0, y: 0 });
           }
       };
@@ -214,7 +238,7 @@ const GameBoard = ({ gameState, onHexClick, onInspectTerritory, playerColorMap, 
       const observer = new ResizeObserver(updateViewBox);
       observer.observe(containerRef.current);
       return () => observer.disconnect();
-  }, [visualHexes, routes]);
+  }, [visualHexes, routes, fitZoom]);
 
   // Track hovered territory for highlighting
   const [hoveredTerritoryId, setHoveredTerritoryId] = useState(null);
@@ -300,25 +324,34 @@ const GameBoard = ({ gameState, onHexClick, onInspectTerritory, playerColorMap, 
     if ((event.button !== 1 && event.button !== 2) || drag.current) return;
     event.preventDefault();
     event.currentTarget.setPointerCapture(event.pointerId);
-    drag.current = { id: event.pointerId, x: event.clientX, y: event.clientY };
-    setIsDragging(true);
+    const hex = event.target.closest('[data-menu-territory]');
+    drag.current = {
+      id: event.pointerId, x: event.clientX, y: event.clientY, moved: false,
+      territoryId: event.button === 2 && hex ? Number(hex.dataset.menuTerritory) : null
+    };
   };
 
   const movePan = (event) => {
     const start = drag.current;
     if (start?.id !== event.pointerId || !baseViewBox) return;
+    if (!start.moved && Math.hypot(event.clientX - start.x, event.clientY - start.y) < 5) return;
+    setIsDragging(true);
     const { clientWidth, clientHeight } = event.currentTarget;
     if (!clientWidth || !clientHeight) return;
     const scale = Math.max(baseViewBox.w / clientWidth, baseViewBox.h / clientHeight) / zoom;
     const dx = (event.clientX - start.x) * scale;
     const dy = (event.clientY - start.y) * scale;
-    drag.current = { id: start.id, x: event.clientX, y: event.clientY };
+    drag.current = { ...start, x: event.clientX, y: event.clientY, moved: true };
     setPan(previous => ({ x: previous.x + dx, y: previous.y + dy }));
   };
 
   const endPan = (event) => {
-    if (drag.current?.id !== event.pointerId) return;
+    const start = drag.current;
+    if (start?.id !== event.pointerId) return;
     drag.current = null;
+    if (event.type === 'pointerup' && !start.moved && start.territoryId != null) {
+      onTerritoryMenu?.(start.territoryId, event.clientX, event.clientY);
+    }
     setIsDragging(false);
     if (event.currentTarget.hasPointerCapture(event.pointerId)) {
       event.currentTarget.releasePointerCapture(event.pointerId);
@@ -359,7 +392,7 @@ const GameBoard = ({ gameState, onHexClick, onInspectTerritory, playerColorMap, 
       {!decorative && <div className="board-controls">
         <button aria-label="Zoom in" onClick={() => setZoom(z => Math.min(z + 0.5, 5))}>+</button>
         <button aria-label="Zoom out" onClick={() => setZoom(z => Math.max(z - 0.5, 0.5))}>−</button>
-        <button onClick={() => { setZoom(1); setPan({x:0,y:0}); }}>Fit</button>
+        <button onClick={() => { setZoom(fitZoom); setPan({x:0,y:0}); }}>Fit</button>
       </div>}
 
       <HexGrid width="100%" height="100%" viewBox={currentViewBox}>
@@ -474,14 +507,24 @@ const GameBoard = ({ gameState, onHexClick, onInspectTerritory, playerColorMap, 
             if (hex.blocked) return null;
             const territory = territoryLookup[hex.territoryId];
             if (!territory) return null;
+            const practiceTarget = trainingTargets?.includes(territory.id) && territory.hexIds?.[0] === hex.id;
             
             return (
               <Hexagon 
                 key={i} 
                 q={hex.q} r={hex.r} s={hex.s} 
                 className="cursor-pointer"
+                data-menu-territory={territory.id}
                 style={{ fill: 'transparent', stroke: 'none' }}
                 onClick={onHexClick ? () => onHexClick(hex.territoryId) : undefined}
+                role={practiceTarget ? 'button' : undefined}
+                tabIndex={practiceTarget ? 0 : undefined}
+                aria-label={practiceTarget ? territory.name : undefined}
+                onKeyDown={practiceTarget ? event => {
+                  if (event.key !== 'Enter' && event.key !== ' ') return;
+                  event.preventDefault();
+                  onHexClick(hex.territoryId);
+                } : undefined}
                 onMouseEnter={decorative ? undefined : () => {
                   setHoveredTerritoryId(territory?.id ?? null);
                   onInspectTerritory?.(territory?.id ?? null);
@@ -517,7 +560,7 @@ const GameBoard = ({ gameState, onHexClick, onInspectTerritory, playerColorMap, 
             </g>
           )}
 
-          {gameState.openingPhase !== 'hidden' && gameState.claimableIds?.map(id => (
+          {!trainingTargets && gameState.openingPhase !== 'hidden' && gameState.claimableIds?.map(id => (
             <path key={id} d={outlinePath(id)} fill="#ffffff" fillOpacity=".16" fillRule="evenodd" pointerEvents="none" />
           ))}
 
@@ -535,19 +578,28 @@ const GameBoard = ({ gameState, onHexClick, onInspectTerritory, playerColorMap, 
           
           <MapRouteArtwork routes={routes} boundaryEdges={boundaryEdges} hexSize={hexSize} />
 
-          {territories.filter(territory => territory.isCommandPost).map(territory => (
+          {territories.filter(territory => territory.isCommandPost && (!trainingTargets || (gameState.openingPhase === 'done' && !hideTrainingPost))).map(territory => (
             <path key={`post-${territory.id}`} d={outlinePath(territory.id)} className="territory-outline"
               stroke="#e9c682" strokeWidth="2.5" strokeDasharray="5 4" />
           ))}
 
-          <path d={outlinePath(hoveredTerritoryId)} className="territory-outline" stroke="#facc15" strokeWidth="2" />
+          {(trainingTargets?.length ? trainingTargets : [trainingHighlight]).filter(id => id != null).map(id => (
+            <path key={id} d={outlinePath(id)} fillRule="evenodd"
+              className={'territory-outline training-outline' + (trainingTargets?.includes(id) ? ' training-target-glow' : '')}
+              stroke="#ffe6a4" strokeWidth="4" />
+          ))}
+          <path d={outlinePath(menuTerritoryId ?? hoveredTerritoryId)} className="territory-outline" stroke="#ffe6a4" opacity={menuTerritoryId == null ? .65 : 1} strokeWidth="2" />
           <path d={outlinePath(selectedTerritoryId)} className="territory-outline" stroke="#f4efe5" strokeWidth="2" />
-          {combatHighlight && (
-            <g className="territory-combat">
-              <path d={outlinePath(combatHighlight.sourceId)} className="territory-outline territory-attack"
-                stroke={getPlayerColor(combatHighlight.attacker ?? territoryLookup[combatHighlight.sourceId]?.owner)} strokeWidth="3" />
-              <path d={outlinePath(combatHighlight.targetId)} className="territory-outline territory-defense"
-                stroke={getPlayerColor(combatHighlight.defender ?? territoryLookup[combatHighlight.targetId]?.owner)} strokeWidth="3" />
+          {shownAttack && (
+            <g key={shownAttack.rollId ?? 'preview'} className="territory-combat" data-preview={!combatHighlight}
+              pointerEvents="none" aria-hidden="true">
+              <path d={outlinePath(shownAttack.sourceId)} className="territory-outline territory-attack"
+                stroke={getPlayerColor(shownAttack.attacker ?? territoryLookup[shownAttack.sourceId]?.owner)} strokeWidth="3" />
+              <path d={outlinePath(shownAttack.targetId)} className="territory-outline territory-defense"
+                stroke={getPlayerColor(shownAttack.defender ?? territoryLookup[shownAttack.targetId]?.owner)} strokeWidth="3" />
+              <path d={outlinePath(shownAttack.sourceId)} className="territory-outline attack-origin-pulse" stroke="#fff0ad" strokeWidth="5" />
+              <path d={outlinePath(shownAttack.targetId)} className="territory-outline attack-impact-pulse" stroke="#ffad85" strokeWidth="6" />
+              <AttackTrail source={textPositions[shownAttack.sourceId]} target={textPositions[shownAttack.targetId]} hexSize={hexSize} />
             </g>
           )}
 
@@ -561,26 +613,34 @@ const GameBoard = ({ gameState, onHexClick, onInspectTerritory, playerColorMap, 
             const x = hexSize * (Math.sqrt(3) * (pos.q + pos.r / 2) + .52);
             const y = hexSize * (1.5 * pos.r - .56);
             const scale = Math.max(.68, hexSize / 20);
+            const crateColor = drop.commander == null ? '#ffcf74' : '#8fdbff';
             return (
               <g key={drop.territoryId} transform={'translate(' + x + ' ' + y + ') scale(' + scale + ')'}
                 pointerEvents="none" aria-hidden="true">
-                <rect x="-7" y="-6" width="14" height="12" rx="2" fill="#221b13" stroke="#ffcf74" strokeWidth="1.7" />
-                <path d="M-6 0H6 M0-5V5" stroke="#ffcf74" strokeWidth="1.5" />
+                {(trainingTargets?.includes(drop.territoryId) || trainingHighlight === drop.territoryId) && (
+                  <circle r="11" className="training-crate-halo" fill="none" stroke="#ffe6a4" strokeWidth="2" />
+                )}
+                <rect x="-7" y="-6" width="14" height="12" rx="2" fill="#17232b" stroke={crateColor} strokeWidth="1.7" />
+                <path d="M-6 0H6 M0-5V5" stroke={crateColor} strokeWidth="1.5" />
               </g>
             );
           })}
           {/* 4. Render Unit Counts */}
           {Object.entries(textPositions).map(([tId, pos]) => {
-            if (!territoryLookup[tId]?.isCommandPost) return null;
+            if (!territoryLookup[tId]?.isCommandPost || (trainingTargets && (gameState.openingPhase !== 'done' || hideTrainingPost))) return null;
             const scale = hexSize / 22;
             const shiftX = pos.units > 0 ? -hexSize * 0.62 : 0;
             const shiftY = pos.units > 0 ? -hexSize * 0.58 : -hexSize * 0.05;
             return (
               <Hexagon key={`post-flag-${tId}`} q={pos.q} r={pos.r} s={pos.s} className="pointer-events-none fill-transparent stroke-none">
+                {revealTrainingPost && <circle className="training-post-impact" r={hexSize * .7}
+                  fill="none" stroke="#ffe39a" strokeWidth="3" />}
                 <g transform={`translate(${shiftX} ${shiftY}) scale(${scale})`}>
-                  <title>Command post</title>
-                  <path d="M0-8V8" stroke="#1a1408" strokeWidth="2.4" />
-                  <path d="M0-8H10L6.5-3.5H0Z" fill="#e9c682" stroke="#1a1408" strokeWidth="1.2" />
+                  <g className={revealTrainingPost ? 'training-post-land' : undefined}>
+                    <title>Capture point</title>
+                    <path d="M0-8V8" stroke="#1a1408" strokeWidth="2.4" />
+                    <path d="M0-8H10L6.5-3.5H0Z" fill="#e9c682" stroke="#1a1408" strokeWidth="1.2" />
+                  </g>
                 </g>
               </Hexagon>
             );
@@ -590,6 +650,7 @@ const GameBoard = ({ gameState, onHexClick, onInspectTerritory, playerColorMap, 
               if (pos.units <= 0) return null;
               
               const profile = playerProfiles && playerProfiles[pos.owner];
+              const upgrade = territoryLookup[Number(tId)]?.upgrade;
               const emblem = profile?.race?.emblem;
               const size = hexSize * 1.15;
               const shape = profile?.selectedSkins?.shape;
@@ -610,6 +671,14 @@ const GameBoard = ({ gameState, onHexClick, onInspectTerritory, playerColorMap, 
                         />
                       )}
 
+                      {upgrade && (
+                        <g transform={'translate(' + size * .55 + ' ' + size * .35 + ') scale(' + size / 42 + ')'}>
+                          <title>{upgrade === 'depot' ? 'Depot' : 'Watchtower'}</title>
+                          <circle r="7" fill="#16252b" stroke="#eac986" />
+                          <path d={upgrade === 'depot' ? 'M0-4V4M-4 0H4' : 'M-4-4V-1H4V-4M-3-1V4H3V-1'}
+                            fill="none" stroke="#eac986" strokeWidth="1.5" />
+                        </g>
+                      )}
                       {!emblem && <text
                         x="0"
                         y="0"
@@ -653,6 +722,34 @@ const GameBoard = ({ gameState, onHexClick, onInspectTerritory, playerColorMap, 
           vector-effect: non-scaling-stroke;
         }
         .territory-combat .territory-outline { filter: drop-shadow(0 0 3px currentColor); }
+        .attack-origin-pulse { animation: attack-outline-pulse .58s ease-out both; }
+        .attack-impact-pulse { animation: attack-outline-pulse .64s .25s ease-out both; }
+        .territory-attack-trail { animation: attack-trail-fade 1.05s ease-out both; }
+        .territory-attack-trail path { fill: none; stroke-linecap: round; stroke-linejoin: round; vector-effect: non-scaling-stroke; }
+        .attack-route-shadow, .attack-route-light { stroke-dasharray: 1; animation: attack-trail-draw .29s ease-out both; }
+        .attack-route-shadow { stroke: #1c130d; stroke-width: 7; }
+        .attack-route-light, .attack-route-tip { stroke: #ffecad; stroke-width: 3; }
+        .attack-route-tip { animation: attack-tip-in .15s .22s ease-out both; }
+        @keyframes attack-outline-pulse { 0%, 100% { opacity: 0; } 23%, 58% { opacity: .95; } }
+        @keyframes attack-trail-fade { 0%, 65% { opacity: 1; } 100% { opacity: 0; } }
+        @keyframes attack-trail-draw { from { stroke-dashoffset: 1; } to { stroke-dashoffset: 0; } }
+        @keyframes attack-tip-in { from { opacity: 0; } to { opacity: 1; } }
+        .territory-combat[data-preview="true"] .territory-attack-trail { animation: attack-trail-fade 1.65s ease-out infinite; }
+        .territory-combat[data-preview="true"] :is(.attack-route-shadow, .attack-route-light) {
+          animation: attack-preview-draw 1.65s ease-out infinite;
+        }
+        .territory-combat[data-preview="true"] .attack-route-tip { animation: attack-preview-tip 1.65s ease-out infinite; }
+        .territory-combat[data-preview="true"] .attack-origin-pulse { animation: attack-preview-origin 1.65s ease-out infinite; }
+        .territory-combat[data-preview="true"] .attack-impact-pulse { animation: attack-preview-impact 1.65s ease-out infinite; }
+        @keyframes attack-preview-draw { 0% { stroke-dashoffset: 1; } 31%, 100% { stroke-dashoffset: 0; } }
+        @keyframes attack-preview-tip { 0%, 25% { opacity: 0; } 36%, 100% { opacity: 1; } }
+        @keyframes attack-preview-origin { 0%, 48%, 100% { opacity: 0; } 16% { opacity: .9; } }
+        @keyframes attack-preview-impact { 0%, 22%, 72%, 100% { opacity: 0; } 38% { opacity: .95; } }
+        @media (prefers-reduced-motion: reduce) {
+          .territory-combat[data-preview="true"] :is(.territory-attack-trail, .territory-attack-trail path) { animation: none; }
+          .territory-attack-trail, .territory-attack-trail path { animation: none; }
+          .attack-origin-pulse, .attack-impact-pulse { display: none; }
+        }
         .game-board-preview svg g polygon,
         .game-board-preview svg g path {
             shape-rendering: geometricPrecision;

@@ -4,13 +4,16 @@ import { useAccount } from '../account/AccountContext';
 import { BACKGROUNDS, SHAPES, TITLES, racePrice, titleName } from '../account/catalog';
 import GameBoard from './GameBoard';
 import ArmyBadge from './ArmyBadge';
+import RaceMascot from './RaceMascot';
 import { TERRITORY_SKINS } from '../constants/skins';
 import './front-end.css';
 import './match.css';
+import { HQ_ABILITIES } from '../utils/hqAbilities';
 import './store.css';
 
 const TABS = [
   ['races', 'Races'],
+  ['hqAbilities', 'HQ abilities'],
   ['titles', 'Titles'],
   ['shapes', 'Badges'],
   ['territories', 'Territory designs'],
@@ -24,6 +27,7 @@ const OWNERSHIP = [
 ];
 
 const SHELVES = {
+  hqAbilities: HQ_ABILITIES.map(item => ({ ...item, slot: 'hqAbilities' })),
   titles: TITLES.map(item => ({ ...item, slot: 'titles' })),
   shapes: SHAPES.map(item => ({ ...item, slot: 'shapes' })),
   backgrounds: BACKGROUNDS.map(item => ({ ...item, slot: 'backgrounds' })),
@@ -31,7 +35,7 @@ const SHELVES = {
   races: RACES.map(race => ({ ...race, slot: 'races', price: racePrice(race.id), description: race.summary }))
 };
 
-const EQUIPMENT_SLOTS = { titles: 'title', shapes: 'shape', backgrounds: 'background', territories: 'territory' };
+const EQUIPMENT_SLOTS = { titles: 'title', shapes: 'shape', backgrounds: 'background', territories: 'territory', hqAbilities: 'hqAbility' };
 const PREVIEW_HEXES = [[0, 0, 0], [-1, 0, 0], [0, -1, 0], [1, -1, 0], [1, 0, 1], [0, 1, 1], [1, 1, 1]];
 const PREVIEW_MAP = {
   visualHexes: PREVIEW_HEXES.map(([q, r, territoryId]) => ({ id: [q, r, -q - r].join(','), q, r, s: -q - r, territoryId })),
@@ -55,7 +59,7 @@ const SWATCH_MAPS = Object.fromEntries(TERRITORY_SKINS.map(item => [
 
 function itemState(account, item) {
   const hasItem = account.owned[item.slot].includes(item.id);
-  const canUse = hasItem || account.unlockAll;
+  const canUse = hasItem || (item.slot !== 'hqAbilities' && account.unlockAll);
   const isEquipped = account.equipped[EQUIPMENT_SLOTS[item.slot]] === item.id;
   return { hasItem, canUse, isEquipped, shortfall: Math.max(0, item.price - account.gold) };
 }
@@ -69,7 +73,8 @@ function Art({ item, name }) {
   }
   return (
     <div className="store-card-art" style={{ '--item-accent': item.color }}>
-      {item.slot === 'races' && <img className="store-race-emblem" src={item.emblem} alt="" />}
+      {item.slot === 'hqAbilities' && <span className="store-hq-emblem" aria-hidden="true">HQ <strong>{item.glyph}</strong></span>}
+      {item.slot === 'races' && <RaceMascot raceId={item.id} /> }
       {item.slot === 'titles' && <div className="store-title-sample"><span>{name}</span><strong>{item.name}</strong></div>}
       {item.slot === 'shapes' && <span className="store-badge" aria-hidden="true"><ArmyBadge emblem={RACES[0].emblem} raceId={RACES[0].id} count={8} shape={item.id} size={75} /></span>}
     </div>
@@ -96,6 +101,7 @@ function ItemPreview({ item, account, buy, equip, panelRef, mode }) {
     <aside ref={panelRef} id="store-item-preview" className="store-detail" aria-label="Item preview">
       <div className="store-live-preview match-map" data-board={background} data-preview={badgePreview ? 'badge' : undefined}>
         <GameBoard gameState={boardState} decorative />
+        {item.slot === 'hqAbilities' && <span className="store-hq-preview" style={{ color: item.color }}>{item.glyph} armies</span>}
         {!badgePreview && <div className="store-preview-name"><strong>{account.name}</strong><span>{title}</span></div>}
       </div>
       <div className="store-detail-body">
@@ -108,7 +114,7 @@ function ItemPreview({ item, account, buy, equip, panelRef, mode }) {
           </dl>
         )}
         <div className="store-action">
-          {mode === 'store' && !hasItem && !account.unlockAll && (
+          {mode === 'store' && !canUse && (
             <>
               <button className="front-button front-primary" disabled={shortfall > 0} onClick={() => buy(item)}>
                 {item.slot === 'races' ? 'Unlock' : 'Buy'} · {item.price} gold
@@ -129,11 +135,10 @@ function ItemPreview({ item, account, buy, equip, panelRef, mode }) {
 }
 
 export default function Store({ onBack, mode = 'store', onOpenPack, onOpenStore }) {
-  const { account, buy, equip, setName } = useAccount();
+  const { account, buy, equip } = useAccount();
   const [tab, setTab] = useState(mode === 'backpack' ? 'all' : 'races');
   const [ownership, setOwnership] = useState('all');
   const [selection, setSelection] = useState({});
-  const [draft, setDraft] = useState(account.name);
   const panelRef = useRef(null);
   const tabs = mode === 'backpack' ? PACK_TABS : TABS;
   const pool = tab === 'all' ? Object.values(SHELVES).flat() : SHELVES[tab];
@@ -162,21 +167,6 @@ export default function Store({ onBack, mode = 'store', onOpenPack, onOpenStore 
           <summary>{account.picture && <img src={account.picture} alt="" />}{account.name}</summary>
           <div className="store-profile-body">
             <p>{titleName(account.equipped.title)} · {SHAPES.find(item => item.id === account.equipped.shape)?.name} badge · {BACKGROUNDS.find(item => item.id === account.equipped.background)?.name}</p>
-            {account.provider === 'guest' && (
-              <form onSubmit={event => {
-                event.preventDefault();
-                const name = draft.trim();
-                if (!name) return;
-                setName(name);
-                setDraft(name);
-              }}>
-                <label htmlFor="commander-name">Commander name</label>
-                <div>
-                  <input id="commander-name" maxLength={24} value={draft} onChange={event => setDraft(event.target.value)} />
-                  <button className="front-button" disabled={!draft.trim() || draft.trim() === account.name}>Save</button>
-                </div>
-              </form>
-            )}
           </div>
         </details>
       </header>
@@ -200,12 +190,12 @@ export default function Store({ onBack, mode = 'store', onOpenPack, onOpenStore 
           <section className="store-grid" aria-label={tabs.find(([id]) => id === tab)[1]}>
             {items.map(item => {
               const { hasItem, canUse, isEquipped, shortfall } = itemState(account, item);
-              const locked = mode === 'store' && !hasItem && !account.unlockAll && shortfall > 0;
+              const locked = mode === 'store' && !canUse && shortfall > 0;
               const label = isEquipped
                 ? 'Equipped'
                 : mode === 'backpack'
                   ? (hasItem ? 'Owned' : 'Not owned')
-                  : (item.price === 0 || hasItem ? (hasItem && item.price ? 'Owned' : 'Included') : account.unlockAll ? 'All access' : item.price + ' gold');
+                  : (item.price === 0 || hasItem ? (hasItem && item.price ? 'Owned' : 'Included') : canUse ? 'All access' : item.price + ' gold');
               return (
                 <button key={`${item.slot}-${item.id}`} className="store-card" aria-pressed={item.id === selected.id && item.slot === selected.slot}
                   data-locked={locked || undefined}

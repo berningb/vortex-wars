@@ -24,6 +24,12 @@ export function resolveCombatRoll({
   const roll = count => Array.from({ length: count }, () => Math.floor(random() * 6) + 1).sort((a, b) => b - a);
   const attackerDice = roll(attackCount);
   const defenderDice = roll(defendingDiceCount(target));
+  const rerollIndex = target.watchtowerReady ? defenderDice.indexOf(1) : -1;
+  const watchtowerReroll = rerollIndex >= 0;
+  if (watchtowerReroll) {
+    [defenderDice[rerollIndex]] = roll(1);
+    defenderDice.sort((a, b) => b - a);
+  }
   const huntingBonus = TERRAIN[source.terrain]?.attackBonus ?? 0;
   let foresight = null;
   const highest = attackerDice[0];
@@ -54,7 +60,7 @@ export function resolveCombatRoll({
   const nextLosingStreak = defLoss > 0 ? 0 : losingStreak + Number(attLoss > 0);
 
   return {
-    attackerDice, defenderDice, attackerWon, attLoss, defLoss, huntingBonus, armorSaved, overwhelmSaved, foresight,
+    attackerDice, defenderDice, attackerWon, attLoss, defLoss, huntingBonus, armorSaved, overwhelmSaved, foresight, watchtowerReroll,
     marshLimit: attackCount < openDice,
     comebackTriggered, comebackChance: chance, nextLosingStreak, nextComebackChance: comebackPercent(nextLosingStreak)
   };

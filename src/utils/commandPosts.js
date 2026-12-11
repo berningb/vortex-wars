@@ -78,7 +78,7 @@ export function territoriesAfterAdvance(origin, outcome, advance) {
   return origin.map(territory => {
     if (territory.id === outcome.sourceId) return { ...territory, units: garrison };
     if (territory.id === outcome.targetId) {
-      return { ...territory, owner: outcome.attacker, units: targetUnits, isHeadquarters: false };
+      return { ...territory, owner: outcome.attacker, units: targetUnits, isHeadquarters: false, upgrade: undefined, watchtowerReady: false };
     }
     if (outcome.recoverId != null && territory.id === outcome.recoverId) {
       return { ...territory, units: territory.units + 1 };

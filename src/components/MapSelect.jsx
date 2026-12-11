@@ -1,5 +1,6 @@
 ﻿import React, { useMemo, useState } from 'react';
 import GameBoard from './GameBoard';
+import RaceMascot from './RaceMascot';
 import { generateMap } from '../utils/mapGenerator';
 import { RACES } from '../constants/races';
 import { PLAYER_COLORS } from '../constants/playerColors';
@@ -10,6 +11,7 @@ import { addTerrain, TERRAIN } from '../utils/terrain';
 import { isSetupClaimable } from '../utils/openingSetup';
 import { useAccount } from '../account/AccountContext';
 import { racePrice } from '../account/catalog';
+import { getHQAbility } from '../utils/hqAbilities';
 import { placeCommandPosts } from '../utils/commandPosts';
 import { generateHighPass, HIGH_PASS_NAME } from '../maps/highPass';
 import './front-end.css';
@@ -125,7 +127,7 @@ export default function MapSelect({ onStartGame, onBack }) {
           <div className="setup-content">
             {tab === 'Commander' && <>
               <div className="setup-race">
-                <img src={race.emblem} alt="" />
+                <RaceMascot raceId={race.id} />
                 <div>
                   <h2>{race.name}</h2>
                   <p><strong>{race.bonusName}</strong> · {race.bonusDesc}</p>
@@ -168,7 +170,7 @@ export default function MapSelect({ onStartGame, onBack }) {
                 scenario: value,
                 commandPosts: value === 'high-pass' ? true : current.commandPosts
               }))} choices={[[ 'skirmish', 'Skirmish' ], [ 'high-pass', 'The High Pass' ]]} />
-              {scenarioMap && <p className="setup-rule-note">Gaps in the land split the map into two sides. The three mountain crossings are command posts.</p>}
+              {scenarioMap && <p className="setup-rule-note">Gaps in the land split the map into two sides. The three mountain crossings are capture points.</p>}
               {!scenarioMap && <>
                 <Options label="Layout" value={layout} onChange={value => change('layout', value)}
                   choices={[[ 'continuous', 'Continuous' ], [ 'chokepoints', 'Chokepoints' ], [ 'separated', 'Separated' ], [ 'waterways', 'Waterways' ]]} />
@@ -208,17 +210,17 @@ export default function MapSelect({ onStartGame, onBack }) {
               <label className="setup-check">
                 <input type="checkbox" checked={scenarioMap || config.commandPosts} disabled={scenarioMap}
                   onChange={event => change('commandPosts', event.target.checked)} />
-                <span><strong>Command posts</strong><small>Three marked territories score 1 each at the start of your turn. First to 5 wins.</small></span>
+                <span><strong>Capture points</strong><small>Three marked territories score 1 each at the start of your turn. First to 5 wins.</small></span>
               </label>
               <label className="setup-check">
                 <input type="checkbox" checked={config.supplyDrops}
                   onChange={event => change('supplyDrops', event.target.checked)} />
-                <span><strong>Supply drops</strong><small>Hold a marked territory through the payout round to receive its armies. An active HQ can call in extra drops.</small></span>
+                <span><strong>Supply drops</strong><small>Hold a marked territory through the payout round to receive its armies. Enables field crates and the HQ Airdrop ability.</small></span>
               </label>
               <label className="setup-check">
                 <input type="checkbox" checked={config.headquarters}
                   onChange={event => change('headquarters', event.target.checked)} />
-                <span><strong>Headquarters</strong><small>Choose an HQ before deployment. It rolls two defense dice with two armies.</small></span>
+                <span><strong>Headquarters</strong><small>Choose an HQ before deployment. It rolls two defense dice with two armies. Equipped ability: {getHQAbility(account.equipped.hqAbility).name}.</small></span>
               </label>
             </>}
           </div>

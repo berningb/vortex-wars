@@ -1,15 +1,24 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import MainMenu from './components/MainMenu';
 import MapSelect from './components/MapSelect';
 import MapEditor from './components/MapEditor';
 import GameView from './components/GameView';
+import { TRAINING_CONFIG } from './maps/training';
+import ProfileSettings from './components/ProfileSettings';
 import Store from './components/Store';
 import { AccountProvider, useAccount } from './account/AccountContext';
 
 function AppShell() {
-  const { account, ready } = useAccount();
+  const { account, ready, markTutorialOffered } = useAccount();
   const [currentView, setCurrentView] = useState('MENU');
   const [gameConfig, setGameConfig] = useState(null);
+
+  useEffect(() => {
+    if (ready && account?.tutorialOffered === false) {
+      setCurrentView('ONBOARDING');
+      markTutorialOffered();
+    }
+  }, [ready, account?.id, account?.tutorialOffered, markTutorialOffered]);
 
   const handleStartGame = (config) => {
     setGameConfig({
@@ -19,6 +28,7 @@ function AppShell() {
       commanderTitle: account.equipped.title,
       boardBackground: account.equipped.background,
       selectedSkins: { ...config.selectedSkins, territory: account.equipped.territory },
+      hqAbility: account.equipped.hqAbility,
       emblemShape: account.equipped.shape
     });
     setCurrentView('GAME');
@@ -30,6 +40,11 @@ function AppShell() {
     switch (currentView) {
       case 'MENU':
         return <MainMenu onNavigate={setCurrentView} />;
+
+      case 'ONBOARDING':
+      case 'TUTORIAL':
+        return <GameView gameConfig={TRAINING_CONFIG} firstPractice={currentView === 'ONBOARDING' || account?.tutorialOffered === false} onLeave={() => setCurrentView('MENU')}
+          onPracticeComplete={() => setCurrentView(account ? 'MAP_SELECT' : 'MENU')} />;
 
       case 'MAP_SELECT':
         return <MapSelect onStartGame={handleStartGame} onBack={() => setCurrentView('MENU')} />;
@@ -61,13 +76,7 @@ function AppShell() {
         );
 
       case 'SETTINGS':
-        return (
-          <div className="flex flex-col items-center justify-center h-screen bg-gray-900 text-white">
-            <h1 className="text-4xl font-bold mb-4 text-gray-500">SETTINGS</h1>
-            <p className="mb-8">Under Construction</p>
-            <button onClick={() => setCurrentView('MENU')} className="px-6 py-2 bg-gray-800 rounded hover:bg-gray-700">Back</button>
-          </div>
-        );
+        return <ProfileSettings onBack={() => setCurrentView('MENU')} />;
 
       default:
         return <MainMenu onNavigate={setCurrentView} />;
