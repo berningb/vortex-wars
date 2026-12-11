@@ -3,7 +3,7 @@ import { createRequire } from 'node:module';
 import { test } from 'node:test';
 import { RACES } from '../src/constants/races.js';
 import { getClaimOptions, resolveOpeningPicks } from '../src/utils/openingSetup.js';
-import { TERRITORY_UPGRADES, buildingSupply, connectedDepots, territoryBuilds, upgradeBlock } from '../src/utils/territoryUpgrades.js';
+import { TERRITORY_UPGRADES, buildingSupply, connectedDepots, territoryBuilds, nextTerritoryBuilds, buildingFamilies, upgradeBlock } from '../src/utils/territoryUpgrades.js';
 import { TERRAIN } from '../src/utils/terrain.js';
 import { roundSpoils } from '../src/utils/roundSpoils.js';
 import { comebackPercent, mountainAttackMinimum, resolveCombatRoll } from '../src/utils/combatDice.js';
@@ -387,7 +387,18 @@ test('terrain offers distinct legal builds and upgrade effects respect supply an
     const builds = territoryBuilds(terrain);
     assert.equal(new Set(builds).size, builds.length);
     assert.ok(builds.length >= 4 && builds.length <= 8);
-    for (const kind of builds) assert.equal(upgradeBlock({ terrain, units: 13 }, kind, false), null);
+    const tile = { terrain, units: 13 };
+    const families = buildingFamilies(terrain);
+    assert.deepEqual(nextTerritoryBuilds(tile), families.map(tiers => tiers[0]));
+    assert.equal(new Set(families.flat()).size, builds.length);
+    for (const tiers of families) {
+      tiers.forEach((kind, index) => {
+        const previous = index ? { ...tile, upgrade: tiers[index - 1] } : tile;
+        assert.equal(upgradeBlock(previous, kind, false), null);
+        if (index) assert.ok(upgradeBlock(tile, kind, false));
+      });
+      assert.deepEqual(nextTerritoryBuilds({ ...tile, upgrade: tiers.at(-1) }), []);
+    }
   }
   const territories = [
     { id: 1, owner: 1, isHeadquarters: true },
@@ -401,7 +412,7 @@ test('terrain offers distinct legal builds and upgrade effects respect supply an
   const stableMap = [territories[0], stable, ...territories.slice(2)];
   assert.deepEqual(connectedDepots(1, stableMap, { 1: [2], 2: [1] }), []);
   assert.deepEqual(connectedDepots(1, stableMap, { 1: [2], 2: [1, 3] }), [2]);
-  assert.ok(upgradeBlock({ id: 5, owner: 1, terrain: 'farmland', units: 13 }, 'stable', false, stableMap));
+  assert.ok(upgradeBlock({ id: 5, owner: 1, terrain: 'farmland', units: 13, upgrade: 'farm' }, 'stable', false, stableMap));
   const roll = (source, target, values) => resolveCombatRoll({
     source: { units: 2, ...source }, target: { units: 1, ...target },
     random: () => (values.shift() - 0.5) / 6
@@ -768,7 +779,7 @@ test('separated layouts stay connected through redundant water routes without to
   }
 });
 
-test('waterways have unclaimable water, an inland lake, and connected double-supply bridges', async () => {
+test('waterways have unclaimable water, an inland lake, and direct passes between banks', async () => {
   const { territoryAdjacency } = await import('../src/utils/mapRoutes.js');
   const { TERRAIN } = await import('../src/utils/terrain.js');
   const bundled = await build({
@@ -788,18 +799,23 @@ test('waterways have unclaimable water, an inland lake, and connected double-sup
     assert.ok(water.length > 7 && water.every(cell => cell.territoryId === null && cell.blocked));
     assert.ok(water.some(cell => cell.water === 'lake'));
     assert.ok(water.some(cell => cell.water === 'river'));
-    const bridges = territories.filter(t => t.terrain === 'bridge');
-    assert.equal(bridges.length, 3);
-    assert.equal(TERRAIN.bridge.supply, 2);
-    const adjacency = territoryAdjacency(territories, visualHexes);
-    const reach = blocked => {
-      const seen = new Set([0]);
-      for (const id of seen) for (const neighbor of adjacency[id]) if (!blocked.includes(neighbor)) seen.add(neighbor);
-      return seen.size;
-    };
-    assert.equal(reach([]), territories.length);
-    assert.ok(reach(bridges.map(t => t.id)) < territories.length - bridges.length);
-
+    function passes(map) {
+      const groups = new Map();
+      assert.ok(map.territories.every(t => t.terrain !== 'bridge'));
+      for (const h of map.visualHexes.filter(h => h.passId != null)) {
+        const bank = map.territories[h.territoryId];
+        assert.ok(bank.hexIds.includes(h.id));
+        assert.ok(map.visualHexes.some(v => v.territoryId === bank.id && v.passId == null));
+        if (!groups.has(h.passId)) groups.set(h.passId,{ crossingWidth:h.crossingWidth,hexIds:[] });
+        groups.get(h.passId).hexIds.push(h.id);
+      }
+      return [...groups.values()];
+    }
+    assert.equal(passes({territories,visualHexes}).length,3);
+    const withoutPasses = territoryAdjacency(territories,visualHexes.filter(h=>h.passId == null));
+    const reached = new Set([0]);
+    for (const id of reached) for (const neighbor of withoutPasses[id]) reached.add(neighbor);
+    assert.ok(reached.size < territories.length);
     const observed = { rivers: false, wide: false, lakes: false, variableCrossings: false, twoTileRiver: false };
     for (const style of Object.keys(observed)) {
       for (const size of [4, 8, 12, 15]) {
@@ -811,7 +827,7 @@ test('waterways have unclaimable water, an inland lake, and connected double-sup
           for (const id of seen) for (const neighbor of graph[id]) seen.add(neighbor);
           assert.equal(seen.size, map.territories.length, style + ' ' + shape + ' ' + size);
           assert.equal(new Set(map.visualHexes.map(cell => cell.id)).size, map.visualHexes.length);
-          const gates = map.territories.filter(t => t.terrain === 'bridge');
+          const gates = passes(map);
           const crossingWidths = new Set(gates.map(t => t.crossingWidth));
           observed.variableCrossings ||= [1, 2, 3].every(width => crossingWidths.has(width));
           observed.twoTileRiver ||= style !== 'wide' && gates.some(t => t.hexIds.length >= t.crossingWidth * 2);
@@ -1186,4 +1202,15 @@ test('every campaign hex is a unique level touching the previous level', async (
     assert.equal(savedProgress({ campaignCleared: count }), STAGES.filter(s => s.chapter < count).length);
   }
   assert.equal(savedProgress({ campaignCleared: 1, campaignHexes: 38 }), 38);
+});
+
+test('HQ deliveries target friendly holdings only and respect cooldowns', () => {
+  for (const [hqAbility, expected] of [['hq-network',[41,2,3,2]],['hq-relief',[40,1,4,2]],['hq-reserve',[42,1,2,2]]]) {
+    const initialMapData = line(4, id => ({ owner: id < 3 ? 1 : 2, units: [40,1,2,2][id], isHeadquarters: id === 0 }));
+    reset({ initialMapData, demoStartInCombat: true, hqAbility }, { autoplay: true });
+    act('useHQAbility');
+    act('useHQAbility');
+    assert.deepEqual(state().territories.map(t => t.units),expected);
+    assert.equal(state().supply.hqReady[1],6);
+  }
 });
