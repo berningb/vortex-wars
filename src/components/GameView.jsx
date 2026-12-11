@@ -6,15 +6,63 @@ import BoardDice from './BoardDice';
 import { PLAYER_COLORS } from '../constants/playerColors';
 import { defendingDiceCount, useGameLogic } from '../hooks/useGameLogic';
 import { TERRAIN } from '../utils/terrain';
+import { advanceAllocation } from '../utils/commandPosts';
 import { useAccount } from '../account/AccountContext';
 import { titleName, victoryGold } from '../account/catalog';
 import './match.css';
 
-const TURN_PHASES = ['Reinforce', 'Attack', 'Fortify', 'Spoils'];
+const TURN_PHASES = [['REINFORCE', 'Reinforce'], ['ATTACK', 'Attack / Transfer'], ['SPOILS', 'Spoils']];
+
+function TroopTransferDialog({ decision, onConfirm, onCancel, paused, rolledDice }) {
+  const dialogRef = useRef(null);
+  const sliderRef = useRef(null);
+  const [amount, setAmount] = useState(decision.initialAmount);
+  const fortifying = decision.kind === 'fortify';
+  const actionLabel = fortifying ? 'Transfer troops' : 'Advance troops';
+  const { garrison, targetUnits } = fortifying
+    ? { garrison: decision.sourceUnits - amount, targetUnits: amount }
+    : advanceAllocation(decision, amount);
+
+  useEffect(() => {
+    if (paused) return;
+    const dialog = dialogRef.current;
+    const delay = rolledDice && !window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 850 : 0;
+    const timer = window.setTimeout(() => {
+      dialog.showModal();
+      sliderRef.current.focus();
+    }, delay);
+    return () => {
+      window.clearTimeout(timer);
+      if (dialog.open) dialog.close();
+    };
+  }, [paused, rolledDice]);
+
+  return (
+    <dialog ref={dialogRef} className="match-dialog advance-dialog" aria-labelledby="advance-heading"
+      onCancel={event => { event.preventDefault(); if (fortifying) onCancel(); }}>
+      <h2 id="advance-heading">{actionLabel}</h2>
+      <form onSubmit={event => { event.preventDefault(); onConfirm(amount); }}>
+        <div className="advance-allocation" aria-live="polite">
+          <span><strong>{garrison}</strong> Stay behind</span>
+          <span><strong>{targetUnits}</strong> Move in</span>
+        </div>
+        <input ref={sliderRef} type="range" aria-label="Troops to move in" aria-valuetext={targetUnits + ' move in'}
+          min={decision.minAdvance} max={decision.maxAdvance} value={amount}
+          onChange={event => setAmount(Number(event.target.value))} />
+        {fortifying && <p className="match-muted">
+          Destination garrison: {decision.destinationUnits + targetUnits + decision.militia}
+          {decision.militia > 0 && ' (includes 1 militia)'}
+        </p>}
+        <button type="submit" className="match-button primary">{actionLabel}</button>
+        {fortifying && <button type="button" className="match-button" onClick={onCancel}>Cancel</button>}
+      </form>
+    </dialog>
+  );
+}
 
 function getPrompt(state, activeName) {
   const { gamePhase, turnSubPhase, currentPlayer, humanPlayerId, openingPhase,
-    selectedTerritoryId, claimableIds, playerArmies, reinforcementsAvailable } = state;
+    selectedTerritoryId, claimableIds, transferIds, playerArmies, reinforcementsAvailable } = state;
   if (gamePhase === 'GAME_OVER') return 'Match complete';
   if (currentPlayer !== humanPlayerId) return activeName + ' is taking their turn.';
   if (gamePhase === 'SETUP_HQ') return 'Choose an owned territory for your headquarters.';
@@ -28,16 +76,15 @@ function getPrompt(state, activeName) {
   }
   if (gamePhase === 'SETUP_DISTRIBUTION') return 'Deploy your reserves. ' + playerArmies[humanPlayerId] + ' left.';
   if (turnSubPhase === 'REINFORCE') return 'Place reinforcements. ' + reinforcementsAvailable + ' left.';
-  if (turnSubPhase === 'SPOILS') return 'Place the armies earned this round. ' + reinforcementsAvailable + ' left.';
-  if (state.pendingAdvance) return 'Choose how many armies advance into the captured territory.';
+  if (turnSubPhase === 'SPOILS') return 'Place spoils on your territories. ' + reinforcementsAvailable + ' left.';
   if (selectedTerritoryId === null) {
     if (turnSubPhase === 'ATTACK' && state.roundStats?.battles > 0) {
       return 'You can keep attacking. Select another territory with at least two armies.';
     }
     return 'Select an owned territory with at least two armies.';
   }
-  if (!claimableIds?.length) return 'No legal targets from here. Try another territory.';
-  return turnSubPhase === 'ATTACK' ? 'Click a highlighted territory to roll. Click it again to keep attacking.' : 'Select a highlighted ally to fortify.';
+  if (!claimableIds?.length && !transferIds.length) return 'No legal targets from here. Try another territory.';
+  return turnSubPhase === 'ATTACK' ? 'Click an enemy to attack, or a green-outlined ally to transfer and finish attacking.' : 'Click a green-outlined ally to transfer.';
 }
 
 function territoriesOwned(state) {
@@ -75,8 +122,8 @@ function Skirmish({ gameConfig, onLeave, onRematch, matchNumber }) {
   const menuRef = useRef(null);
   const { territories, gamePhase, turnSubPhase, currentPlayer, humanPlayerId, playerProfiles,
     timeLeft, selectedTerritoryId, lastCombatResult, combatLog,
-    lostHeadquarters, setupRules, paused, reinforcementBreakdown, roundStats,
-    commandScore, winnerId, pendingAdvance, commandPosts, supply, hasSupplyTarget } = state;
+    lostHeadquarters, setupRules, paused, reinforcementBreakdown,
+    commandScore, winnerId, pendingTransfer, commandPosts, supply, hasSupplyTarget } = state;
 
   const playerIds = useMemo(() => Object.keys(playerProfiles).map(Number), [playerProfiles]);
   const ownColor = gameConfig?.playerColor || 1;
@@ -110,12 +157,6 @@ function Skirmish({ gameConfig, onLeave, onRematch, matchNumber }) {
   const inspectedDrop = supply?.drops.find(drop => drop.territoryId === inspected?.id);
   const playerRace = playerProfiles[humanPlayerId]?.race.id;
   const winningPlayer = isFinished ? winnerId : null;
-  const advanceStay = pendingAdvance
-    ? pendingAdvance.survivors - pendingAdvance.advance + (pendingAdvance.beachhead ? 1 : 0)
-    : 0;
-  const advanceMove = pendingAdvance
-    ? pendingAdvance.advance + (pendingAdvance.mycelianBonus || 0)
-    : 0;
   useEffect(() => {
     if (winningPlayer !== humanPlayerId) return;
     const amount = victoryGold(gameConfig);
@@ -127,7 +168,8 @@ function Skirmish({ gameConfig, onLeave, onRematch, matchNumber }) {
     ['SETUP_DISTRIBUTION', 'Deploy']
   ].filter(([id]) => (id !== 'SETUP_SELECTION' || setupRules.claimMode !== 'random')
     && (id !== 'SETUP_HQ' || setupRules.headquarters));
-  const phases = isSetup ? setupPhases : TURN_PHASES.map(phase => [phase.toUpperCase(), phase]);
+  const phases = isSetup ? setupPhases : TURN_PHASES;
+  const activePhase = isSetup ? gamePhase : turnSubPhase === 'FORTIFY' ? 'ATTACK' : turnSubPhase;
 
   return (
     <div className="match-shell">
@@ -141,7 +183,7 @@ function Skirmish({ gameConfig, onLeave, onRematch, matchNumber }) {
         {!isFinished && (
           <ol className="match-phases" aria-label="Match phase">
             {phases.map(([id, label]) => (
-              <li key={id} aria-current={id === (isSetup ? gamePhase : turnSubPhase) ? 'step' : undefined}>{label}</li>
+              <li key={id} aria-current={id === activePhase ? 'step' : undefined}>{label}</li>
             ))}
           </ol>
         )}
@@ -223,7 +265,7 @@ function Skirmish({ gameConfig, onLeave, onRematch, matchNumber }) {
                       <p>Round {supply.round}{supply.drops.length > 0
                         && ' \u00b7 ' + supply.drops.length + (supply.drops.length === 1 ? ' marked drop' : ' marked drops')}</p>
                       {inspectedDrop && <p className="match-muted">Hold this territory through round {inspectedDrop.dueRound} for +{inspectedDrop.armies} armies.</p>}
-                      {humanTurn && hasHQ && !pendingAdvance && (
+                      {humanTurn && hasHQ && !pendingTransfer && (
                         <button className="match-button" disabled={dropWait > 0 || !hasSupplyTarget}
                           title="Call in +5 armies on a random frontline territory. Its owner at the end of the next round receives them."
                           onClick={actions.callSupplyDrop}>{dropWait ? 'HQ airdrop in ' + dropWait + (dropWait === 1 ? ' round' : ' rounds')
@@ -255,16 +297,6 @@ function Skirmish({ gameConfig, onLeave, onRematch, matchNumber }) {
                         ].filter(Boolean).join(', ') + '.'}
                     </p>
                   )}
-                  {humanTurn && turnSubPhase === 'ATTACK' && roundStats?.battles > 0 && (
-                    <p className="match-muted">Spoils wait until you choose fortify. Other armies can still attack.</p>
-                  )}
-                  {humanTurn && turnSubPhase === 'FORTIFY' && roundStats?.battles > 0 && (
-                    <p className="match-muted">
-                      {roundStats.conquests > 0
-                        ? 'This round earned armies to place after fortify.'
-                        : 'No territory taken. 2 armies to rebuild after fortify.'}
-                    </p>
-                  )}
                   {inspectedTerrain && (
                     <div className="terrain-inspector">
                       <strong>{inspectedTerrain.label} · {inspected.owner > 0 ? playerName(inspected.owner) : 'Neutral'}</strong>
@@ -281,9 +313,6 @@ function Skirmish({ gameConfig, onLeave, onRematch, matchNumber }) {
                   {humanTurn && !isSetup && turnSubPhase === 'FORTIFY' && playerRace === 'nomad' && hasTerrain && (
                     <p className="match-muted">An all-plains route extends your reach to four territories. Move up to four armies.</p>
                   )}
-                  {pendingAdvance?.beachhead && (
-                    <p className="match-muted">Beachhead adds one garrison army on the territory you attacked from.</p>
-                  )}
                   {inspected?.isCommandPost && (
                     <p className="match-muted">{inspected.name ? inspected.name + '. ' : ''}Command post. Holding it at the start of your turn scores 1. First to 5 wins.</p>
                   )}
@@ -295,7 +324,7 @@ function Skirmish({ gameConfig, onLeave, onRematch, matchNumber }) {
                   )}
                   {!isHQSelection && inspected && !inspected.isHeadquarters && selectedTerritoryId !== null
                     && inspected.id !== selectedTerritoryId && state.claimableIds
-                    && !state.claimableIds.includes(inspected.id) && (
+                    && !state.claimableIds.includes(inspected.id) && !state.transferIds.includes(inspected.id) && (
                       <p className="match-muted">That territory is outside this move’s legal targets.</p>
                     )}
                 </div>
@@ -303,22 +332,9 @@ function Skirmish({ gameConfig, onLeave, onRematch, matchNumber }) {
                   <button className="match-button primary" disabled={selectedTerritoryId === null}
                     onClick={actions.confirmHeadquarters}>Confirm HQ</button>
                 )}
-                {humanTurn && pendingAdvance && (
-                  <div className="advance-choice">
-                    <p className="match-muted">{advanceMove} advance. {advanceStay} stay behind.</p>
-                    <div className="advance-stepper">
-                      <button className="match-button" disabled={pendingAdvance.advance <= 1}
-                        onClick={() => actions.setAdvance(pendingAdvance.advance - 1)}>Fewer</button>
-                      <strong>{pendingAdvance.advance}</strong>
-                      <button className="match-button" disabled={pendingAdvance.advance >= pendingAdvance.maxAdvance}
-                        onClick={() => actions.setAdvance(pendingAdvance.advance + 1)}>More</button>
-                    </div>
-                    <button className="match-button primary" onClick={actions.confirmAdvance}>Confirm advance</button>
-                  </div>
-                )}
-                {humanTurn && !pendingAdvance && !isSetup && turnSubPhase !== 'REINFORCE' && turnSubPhase !== 'SPOILS' && (
+                {humanTurn && !pendingTransfer && !isSetup && turnSubPhase !== 'REINFORCE' && turnSubPhase !== 'SPOILS' && (
                   <button className="match-button primary" onClick={actions.nextPhase}>
-                    {turnSubPhase === 'ATTACK' ? 'Go to Fortify' : (roundStats?.battles > 0 ? 'Collect spoils' : 'End turn')}
+                    End turn
                   </button>
                 )}
               </div>
@@ -333,6 +349,12 @@ function Skirmish({ gameConfig, onLeave, onRematch, matchNumber }) {
           </details>
         </aside>
       </div>
+
+      {pendingTransfer && (
+        <TroopTransferDialog decision={pendingTransfer} paused={paused} onCancel={actions.cancelTransfer}
+          rolledDice={pendingTransfer.kind !== 'fortify' && Boolean(lastCombatResult?.attackerDice?.length)}
+          onConfirm={actions.confirmTransfer} />
+      )}
 
       <dialog ref={menuRef} className="match-dialog" aria-labelledby="match-menu-heading" onCancel={actions.resume}>
         <h2 id="match-menu-heading">Match menu</h2>

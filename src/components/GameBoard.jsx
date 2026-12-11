@@ -55,7 +55,7 @@ const GameBoard = ({ gameState, onHexClick, onInspectTerritory, playerColorMap, 
   const [zoom, setZoom] = useState(1);
   const [pan, setPan] = useState({ x: 0, y: 0 });
   const [isDragging, setIsDragging] = useState(false);
-  const [dragStart, setDragStart] = useState({ x: 0, y: 0 });
+  const drag = useRef(null);
 
   // Helper to get color hex code for a player
   const getPlayerColor = (owner) => {
@@ -296,32 +296,33 @@ const GameBoard = ({ gameState, onHexClick, onInspectTerritory, playerColorMap, 
     setZoom(newZoom);
   };
 
-  const handleMouseDown = (e) => {
-    // Only drag with left mouse button (0) or middle (1)
-    if (e.button !== 0 && e.button !== 1) return;
+  const startPan = (event) => {
+    if ((event.button !== 1 && event.button !== 2) || drag.current) return;
+    event.preventDefault();
+    event.currentTarget.setPointerCapture(event.pointerId);
+    drag.current = { id: event.pointerId, x: event.clientX, y: event.clientY };
     setIsDragging(true);
-    setDragStart({ x: e.clientX, y: e.clientY });
   };
 
-  const handleMouseMove = (e) => {
-    if (!isDragging || !baseViewBox) return;
-    const dx = e.clientX - dragStart.x;
-    const dy = e.clientY - dragStart.y;
-    
-    // Scale drag by current zoom level to match SVG coordinate space
-    // If viewBox width is 1000 and container width is 500, dragging 1px pixel moves 2 units in SVG space
-    const containerWidth = containerRef.current.clientWidth;
-    const svgScale = (baseViewBox.w / zoom) / containerWidth;
-    
-    setPan(prev => ({
-        x: prev.x + dx * svgScale,
-        y: prev.y + dy * svgScale
-    }));
-    setDragStart({ x: e.clientX, y: e.clientY });
+  const movePan = (event) => {
+    const start = drag.current;
+    if (start?.id !== event.pointerId || !baseViewBox) return;
+    const { clientWidth, clientHeight } = event.currentTarget;
+    if (!clientWidth || !clientHeight) return;
+    const scale = Math.max(baseViewBox.w / clientWidth, baseViewBox.h / clientHeight) / zoom;
+    const dx = (event.clientX - start.x) * scale;
+    const dy = (event.clientY - start.y) * scale;
+    drag.current = { id: start.id, x: event.clientX, y: event.clientY };
+    setPan(previous => ({ x: previous.x + dx, y: previous.y + dy }));
   };
 
-  const handleMouseUp = () => {
+  const endPan = (event) => {
+    if (drag.current?.id !== event.pointerId) return;
+    drag.current = null;
     setIsDragging(false);
+    if (event.currentTarget.hasPointerCapture(event.pointerId)) {
+      event.currentTarget.releasePointerCapture(event.pointerId);
+    }
   };
 
   // CALCULATE CURRENT VIEWBOX
@@ -344,12 +345,15 @@ const GameBoard = ({ gameState, onHexClick, onInspectTerritory, playerColorMap, 
   return (
     <div 
         ref={containerRef} 
-        className="w-full h-full flex justify-center items-center overflow-hidden game-board-preview cursor-move relative group"
+        className={'w-full h-full flex justify-center items-center overflow-hidden game-board-preview relative group' +
+          (isDragging ? ' is-panning' : '')}
         onWheel={decorative ? undefined : handleWheel}
-        onMouseDown={decorative ? undefined : handleMouseDown}
-        onMouseMove={handleMouseMove}
-        onMouseUp={handleMouseUp}
-        onMouseLeave={handleMouseUp}
+        onContextMenu={decorative ? undefined : event => event.preventDefault()}
+        onPointerDown={decorative ? undefined : startPan}
+        onPointerMove={movePan}
+        onPointerUp={endPan}
+        onPointerCancel={endPan}
+        onLostPointerCapture={endPan}
     >
       {/* Zoom Controls Overlay */}
       {!decorative && <div className="board-controls">
@@ -517,6 +521,11 @@ const GameBoard = ({ gameState, onHexClick, onInspectTerritory, playerColorMap, 
             <path key={id} d={outlinePath(id)} fill="#ffffff" fillOpacity=".16" fillRule="evenodd" pointerEvents="none" />
           ))}
 
+          {gameState.transferIds?.map(id => (
+            <path key={id} d={outlinePath(id)} className="territory-outline"
+              stroke="#97e5c5" strokeWidth="2" strokeDasharray="4 3" />
+          ))}
+
           {/* 2. Render Territory Perimeter Borders */}
           <g stroke="#374151" strokeWidth="2" strokeLinecap="round" fill="none">
               {boundaryEdges.map((edge, i) => (
@@ -633,6 +642,7 @@ const GameBoard = ({ gameState, onHexClick, onInspectTerritory, playerColorMap, 
         </Layout>
       </HexGrid>
       <style>{`
+        .game-board-preview.is-panning, .game-board-preview.is-panning * { cursor: grabbing; }
         .territory-outline { fill: none; pointer-events: none; stroke-linecap: round; stroke-linejoin: round; vector-effect: non-scaling-stroke; }
         .terrain-owner-edge {
           fill: none;

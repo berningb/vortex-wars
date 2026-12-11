@@ -228,7 +228,16 @@ test('HQ capture keeps the defender alive and captures earn spoils exactly once'
   assert.equal(state().territories[3].isHeadquarters, false);
   assert.equal(state().territories[1].owner, 2);
   assert.equal(state().gamePhase, 'GAME_LOOP');
+  assert.ok(state().pendingTransfer);
+  const { survivors } = state().pendingTransfer;
   act('nextPhase');
+  act('handleTerritoryClick', 1);
+  assert.equal(state().turnSubPhase, 'ATTACK');
+  assert.ok(state().pendingTransfer);
+  act('confirmTransfer', 2);
+  assert.equal(state().pendingTransfer, null);
+  assert.equal(state().territories[2].units, survivors - 2);
+  assert.equal(state().territories[3].units, 2);
   act('nextPhase');
   assert.equal(state().turnSubPhase, 'SPOILS');
   const before = state().reinforcementsAvailable;
@@ -270,7 +279,6 @@ test('a human who loses their HQ still receives a playable turn on surviving lan
   }));
   Math.random = () => .99;
   reset({ initialMapData, demoStartInCombat: true }, { autoplay: true });
-  act('nextPhase');
   act('nextPhase');
   advanceUntil(() => state().currentPlayer === 2 && state().turnSubPhase === 'ATTACK');
   let roll = 0;
@@ -321,7 +329,6 @@ test('Warden forts add militia only on an enemy border', () => {
   const initialMapData = line(4, id => ({ owner: id < 3 ? 1 : 2, units: 3 }));
   for (const [source, target, expectedUnits] of [[1, 2, 6], [0, 1, 5]]) {
     reset({ initialMapData, demoStartInCombat: true, demoRaces: ['warden'] }, { autoplay: true });
-    act('nextPhase');
     act('handleTerritoryClick', source);
     act('handleTerritoryClick', target);
     assert.equal(state().territories[source].units, 1);
@@ -345,7 +352,6 @@ test('Stewards earn one reinforcement for two qualifying regions and none when j
     Math.random = () => .99;
     const initialMapData = line(owners.length, id => ({ owner: owners[id], units: owners[id] === 1 ? 14 : 1 }));
     reset({ initialMapData, demoStartInCombat: true, demoRaces: ['steward', 'human'] }, { autoplay: true });
-    act('nextPhase');
     act('nextPhase');
     advanceUntil(() => state().currentPlayer === 1);
     assert.equal(state().reinforcementBreakdown.outpostBonus, expected);
@@ -500,11 +506,11 @@ test('Nomad four-step fortification requires uninterrupted plains and moves at m
     const board = line(6, id => ({ owner: id < 5 ? 1 : 2, units: id === 0 ? 10 : 1,
       terrain: interrupted && id === 2 ? 'hills' : 'plains' }));
     reset({ initialMapData: board, demoRaces: ['nomad'], demoStartInCombat: true }, { autoplay: true });
-    act('nextPhase');
     act('handleTerritoryClick', 0);
-    assert.equal(state().claimableIds.includes(4), !interrupted);
+    assert.equal(state().transferIds.includes(4), !interrupted);
     act('handleTerritoryClick', 4);
     assert.equal(state().territories[4].units, interrupted ? 1 : 5);
+    assert.equal(state().territories[0].units, interrupted ? 10 : 6);
     if (!interrupted) assert.equal(state().currentPlayer, 2);
   }
 });
@@ -514,7 +520,6 @@ test('Celestials earn Divinity after a peaceful turn and Ancients earn Dominion 
   reset({ claimMode: 'random', headquarters: false, playerRace: 'celestial' });
   deployAt(0);
   assert.equal(state().reinforcementBreakdown.divinityBonus, 0);
-  act('nextPhase');
   act('nextPhase');
   advanceUntil(() => state().currentPlayer === 1);
   assert.equal(state().reinforcementBreakdown.divinityBonus, 2);
@@ -647,11 +652,9 @@ test('HQ drops are limited to one call per cooldown and pay the territory holder
   const [drop] = state().supply.drops;
   assert.deepEqual(drop, { territoryId: 2, dueRound: 2, armies: 5, commander: 1 });
   act('nextPhase');
-  act('nextPhase');
   advanceUntil(() => state().supply.round === 2);
   assert.equal(state().supply.drops.length, 1);
   deployAt(0);
-  act('nextPhase');
   act('nextPhase');
   advanceUntil(() => state().supply.round === 3);
   assert.equal(state().supply.drops.length, 0);
@@ -791,4 +794,51 @@ test('waterways have unclaimable water, an inland lake, and connected double-sup
   } finally {
     Math.random = () => .99;
   }
+});
+
+test('a friendly click transfers directly from attack and places spoils before handing over the turn', () => {
+  combatFixture([12, 1, 1, 2], 'human', 'human');
+  const capture = attackWith(0, 1, [.9, .9, .9, .1]);
+  assert.ok(capture.conquest);
+  assert.equal(state().territories[1].owner, 1);
+  act('handleTerritoryClick', 1);
+  assert.ok(state().transferIds.includes(0));
+  assert.ok(state().claimableIds.includes(2));
+  act('handleTerritoryClick', 0);
+  assert.equal(state().territories[0].units, 11);
+  assert.equal(state().territories[1].units, 1);
+  assert.equal(state().turnSubPhase, 'SPOILS');
+  assert.equal(state().currentPlayer, 1);
+  assert.equal(state().reinforcementsAvailable, 2);
+  act('handleTerritoryClick', 0);
+  act('handleTerritoryClick', 0);
+  assert.equal(state().currentPlayer, 2);
+});
+
+test('human fortify previews one army, allows cancel, and only transfers the confirmed amount', () => {
+  Math.random = () => .99;
+  const map = line(4);
+  map.routes = { seaLinks: [{ ids: [0, 2] }] };
+  reset({ initialMapData: map, claimMode: 'random', headquarters: false });
+  deployAt(2);
+  act('handleTerritoryClick', 2);
+  const initial = state().territories;
+  act('handleTerritoryClick', 0);
+  assert.equal(state().pendingTransfer.kind, 'fortify');
+  assert.equal(state().pendingTransfer.initialAmount, 1);
+  assert.equal(state().pendingTransfer.maxAdvance, initial[2].units - 1);
+  assert.strictEqual(state().territories, initial);
+  act('nextPhase');
+  assert.equal(state().currentPlayer, 1);
+  act('cancelTransfer');
+  assert.equal(state().pendingTransfer, null);
+  assert.strictEqual(state().territories, initial);
+  assert.equal(state().selectedTerritoryId, 2);
+  act('handleTerritoryClick', 0);
+  act('confirmTransfer', 3);
+  assert.equal(state().territories[2].units, initial[2].units - 3);
+  assert.equal(state().territories[0].units, initial[0].units + 3);
+  assert.equal(state().currentPlayer, 2);
+  act('confirmTransfer', 3);
+  assert.equal(state().territories[0].units, initial[0].units + 3);
 });

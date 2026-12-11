@@ -64,17 +64,23 @@ export function chooseAdvance(survivors, { sourceExposed = false, sourcePost = f
   return maxAdvance;
 }
 
-export function territoriesAfterAdvance(origin, pending, advance) {
-  const limits = advanceLimits(pending.survivors);
+export function advanceAllocation(outcome, advance) {
+  const limits = advanceLimits(outcome.survivors);
   const movedArmies = limits.hasChoice ? advance : 1;
-  const garrison = (limits.hasChoice ? pending.survivors - movedArmies : 1) + (pending.beachhead ? 1 : 0);
-  const targetUnits = movedArmies + (pending.mycelianBonus || 0);
+  const beachhead = outcome.beachhead && movedArmies > 1 ? 1 : 0;
+  const garrison = Math.max(1, outcome.survivors - movedArmies) + beachhead;
+  const targetUnits = movedArmies - beachhead + (outcome.mycelianBonus || 0);
+  return { garrison, targetUnits };
+}
+
+export function territoriesAfterAdvance(origin, outcome, advance) {
+  const { garrison, targetUnits } = advanceAllocation(outcome, advance);
   return origin.map(territory => {
-    if (territory.id === pending.sourceId) return { ...territory, units: garrison };
-    if (territory.id === pending.targetId) {
-      return { ...territory, owner: pending.attacker, units: targetUnits, isHeadquarters: false };
+    if (territory.id === outcome.sourceId) return { ...territory, units: garrison };
+    if (territory.id === outcome.targetId) {
+      return { ...territory, owner: outcome.attacker, units: targetUnits, isHeadquarters: false };
     }
-    if (pending.recoverId != null && territory.id === pending.recoverId) {
+    if (outcome.recoverId != null && territory.id === outcome.recoverId) {
       return { ...territory, units: territory.units + 1 };
     }
     return territory;

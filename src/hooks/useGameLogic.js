@@ -230,7 +230,7 @@ export const useGameLogic = (config, { autoplay = false, suspendAutoplay = false
   const [pendingPicks, setPendingPicks] = useState({});
   const [commandScore, setCommandScore] = useState({});
   const [winnerId, setWinnerId] = useState(null);
-  const [pendingAdvance, setPendingAdvance] = useState(null);
+  const [pendingTransfer, setPendingTransfer] = useState(null);
   const [supply, setSupply] = useState(newSupplyState);
   const supplyRef = useRef(supply);
   const updateSupply = (next) => {
@@ -257,7 +257,7 @@ export const useGameLogic = (config, { autoplay = false, suspendAutoplay = false
     pendingPicks,
     commandScore,
     winnerId,
-    pendingAdvance
+    pendingTransfer
   };
 
   const commit = (partial) => {
@@ -322,7 +322,7 @@ export const useGameLogic = (config, { autoplay = false, suspendAutoplay = false
     setCommandScore({});
     updateSupply(newSupplyState());
     setWinnerId(null);
-    setPendingAdvance(null);
+    setPendingTransfer(null);
 
     const profiles = {};
     playerIds.forEach(pid => {
@@ -383,7 +383,7 @@ export const useGameLogic = (config, { autoplay = false, suspendAutoplay = false
       pendingPicks: {},
       commandScore: {},
       winnerId: null,
-      pendingAdvance: null
+      pendingTransfer: null
     });
     if (!startInCombat && rules.claimMode === 'random') pushLog('Territories dealt at random.');
   }, [config?.initialMapData, mapSize, config?.mapShape, config?.playerRace, botCount, config?.claimMode, config?.expansion, config?.hiddenOpening, config?.headquarters, config?.commandPosts, config?.supplyDrops, config?.demoRaces, config?.demoStartInCombat, autoplay]);
@@ -400,16 +400,16 @@ export const useGameLogic = (config, { autoplay = false, suspendAutoplay = false
   const endMatch = (winner, message) => {
     setGamePhase(PHASES.GAME_OVER);
     setWinnerId(winner ?? null);
+    setPendingTransfer(null);
     setSelectedTerritoryId(null);
     setReinforcementsAvailable(0);
     setReinforcementBreakdown(null);
-    setPendingAdvance(null);
     commit({
       gamePhase: PHASES.GAME_OVER,
       winnerId: winner ?? null,
       selectedTerritoryId: null,
       reinforcementsAvailable: 0,
-      pendingAdvance: null
+      pendingTransfer: null
     });
     pushLog(message);
   };
@@ -493,7 +493,7 @@ export const useGameLogic = (config, { autoplay = false, suspendAutoplay = false
     const s = latestRef.current;
     const supply = supplyRef.current;
     if (!config?.supplyDrops || pausedAt.current !== null || s.gamePhase !== PHASES.GAME_LOOP
-      || s.pendingAdvance || s.currentPlayer !== player || supply.round < (supply.hqReady[player] || 1)
+      || s.pendingTransfer || s.currentPlayer !== player || supply.round < (supply.hqReady[player] || 1)
       || !s.territories.some(t => t.owner === player && t.isHeadquarters)) return false;
     const drop = createDrop(supply, s.territories, s.adjacencyMap, player);
     if (!drop) return false;
@@ -766,41 +766,68 @@ export const useGameLogic = (config, { autoplay = false, suspendAutoplay = false
         targetExposed: isExposed(targetId, attacker, s.territories, s.adjacencyMap, sourceId)
       })
       : limits.maxAdvance;
-    const pending = {
-      origin: s.territories,
+    const outcome = {
       attacker,
       sourceId,
       targetId,
       survivors,
-      advance,
-      maxAdvance: limits.maxAdvance,
       mycelianBonus,
       beachhead,
       recoverId
     };
-    const nextTerritories = territoriesAfterAdvance(s.territories, pending, advance);
+    const nextTerritories = territoriesAfterAdvance(s.territories, outcome, advance);
     const now = Date.now();
     const enemiesRemain = nextTerritories.some(territory => territory.owner > 0 && territory.owner !== attacker);
-    const ask = !automated && limits.hasChoice && enemiesRemain;
+    const minAdvance = beachhead ? 2 : 1;
+    const decision = !automated && enemiesRemain && limits.maxAdvance > minAdvance
+      ? { ...outcome, origin: s.territories, minAdvance, maxAdvance: limits.maxAdvance, initialAmount: limits.maxAdvance }
+      : null;
+    setPendingTransfer(decision);
+    if (decision) setTimeLeft(null);
     expiredTurnRef.current = null;
     setTerritories(nextTerritories);
     setSelectedTerritoryId(null);
     setTurnStartTime(now);
-    setPendingAdvance(ask ? pending : null);
     setLastCombatResult(combatResult);
     commit({
       territories: nextTerritories,
       selectedTerritoryId: null,
       turnStartTime: now,
-      pendingAdvance: ask ? pending : null
+      pendingTransfer: decision
     });
     pushLog(message);
     if (!enemiesRemain) endMatch(attacker, `${labelFor(attacker)} won the match.`);
   };
 
+  const clearTransfer = () => {
+    const now = Date.now();
+    expiredTurnRef.current = null;
+    setPendingTransfer(null);
+    setTurnStartTime(now);
+    commit({ pendingTransfer: null, turnStartTime: now });
+  };
+
+  const cancelTransfer = () => {
+    if (latestRef.current.pendingTransfer?.kind === 'fortify') clearTransfer();
+  };
+
+  const confirmTransfer = (value) => {
+    const s = latestRef.current;
+    const decision = s.pendingTransfer;
+    if (!decision || pausedAt.current !== null || !Number.isInteger(value)) return;
+    const amount = Math.max(decision.minAdvance, Math.min(decision.maxAdvance, value));
+    clearTransfer();
+    if (decision.kind === 'fortify') {
+      if (handleMove(decision.sourceId, decision.targetId, { amount })) finishFortify();
+      return;
+    }
+    const nextTerritories = territoriesAfterAdvance(decision.origin, decision, amount);
+    setTerritories(nextTerritories);
+    commit({ territories: nextTerritories });
+  };
+
   const handleAttack = (sourceId, targetId, attacker) => {
     const s = latestRef.current;
-    if (s.pendingAdvance) return;
     if (s.gamePhase !== PHASES.GAME_LOOP || s.turnSubPhase !== SUB_PHASES.ATTACK) return;
     if (attacker !== s.currentPlayer) return;
     const source = s.territories.find(t => t.id === sourceId);
@@ -865,7 +892,7 @@ export const useGameLogic = (config, { autoplay = false, suspendAutoplay = false
           rs.specterRecovered[defender] = true;
         }
       }
-      beachhead = attackerRace === 'vanguard' && newAttUnits >= 2 && !rs.beachheadUsed[attacker];
+      beachhead = attackerRace === 'vanguard' && newAttUnits >= 3 && !rs.beachheadUsed[attacker];
       if (beachhead) rs.beachheadUsed[attacker] = true;
       const notes = [
         mycelianBonus ? 'Proliferation +1' : null,
@@ -943,7 +970,7 @@ export const useGameLogic = (config, { autoplay = false, suspendAutoplay = false
     });
   };
 
-  const handleMove = (sourceId, targetId) => {
+  const handleMove = (sourceId, targetId, { amount, offerChoice = false } = {}) => {
     const s = latestRef.current;
     const source = s.territories.find(t => t.id === sourceId);
     const target = s.territories.find(t => t.id === targetId);
@@ -954,113 +981,59 @@ export const useGameLogic = (config, { autoplay = false, suspendAutoplay = false
     if (!allowed.includes(targetId)) return;
 
     const moveCap = raceId === 'nomad' ? 4 : source.units - 1;
-    const moveAmount = Math.min(moveCap, source.units - 1);
+    const maxAdvance = Math.min(moveCap, source.units - 1);
     const militia = raceId === 'warden' && s.adjacencyMap[targetId]?.some(id =>
       s.territories.some(t => t.id === id && t.owner > 0 && t.owner !== s.currentPlayer)
     ) ? 1 : 0;
+    if (offerChoice && maxAdvance > 1) {
+      const decision = {
+        kind: 'fortify', sourceId, targetId, sourceUnits: source.units, destinationUnits: target.units,
+        militia, minAdvance: 1, maxAdvance, initialAmount: 1
+      };
+      setPendingTransfer(decision);
+      setTimeLeft(null);
+      commit({ pendingTransfer: decision });
+      return true;
+    }
+    const moveAmount = Math.min(amount ?? maxAdvance, maxAdvance);
     const nextTerritories = s.territories.map(t => {
-      if (t.id === sourceId) return { ...t, units: 1 };
+      if (t.id === sourceId) return { ...t, units: source.units - moveAmount };
       if (t.id === targetId) return { ...t, units: t.units + moveAmount + militia };
       return t;
     });
     setTerritories(nextTerritories);
     setSelectedTerritoryId(null);
     commit({ territories: nextTerritories, selectedTerritoryId: null });
-    pushLog(`Fortified ${moveAmount} units.${militia ? ' Militia Posts added one army.' : ''}`);
-  };
-
-  const setAdvance = (advance) => {
-    const s = latestRef.current;
-    const pending = s.pendingAdvance;
-    if (!pending) return;
-    const nextAdvance = Math.min(pending.maxAdvance, Math.max(1, advance));
-    const nextTerritories = territoriesAfterAdvance(pending.origin, pending, nextAdvance);
-    const nextPending = { ...pending, advance: nextAdvance };
-    setTerritories(nextTerritories);
-    setPendingAdvance(nextPending);
-    commit({ territories: nextTerritories, pendingAdvance: nextPending });
-  };
-
-  const confirmAdvance = () => {
-    const s = latestRef.current;
-    const pending = s.pendingAdvance;
-    if (!pending) return;
-    const limits = advanceLimits(pending.survivors);
-    const movedArmies = limits.hasChoice ? pending.advance : 1;
-    const garrison = (limits.hasChoice ? pending.survivors - movedArmies : 1) + (pending.beachhead ? 1 : 0);
-    const moved = movedArmies + (pending.mycelianBonus || 0);
-    const now = Date.now();
-    expiredTurnRef.current = null;
-    setPendingAdvance(null);
-    setTurnStartTime(now);
-    commit({ pendingAdvance: null, turnStartTime: now });
-    pushLog(`${labelFor(pending.attacker)} advanced ${moved} and left ${garrison} behind.`);
+    pushLog(`Transferred ${moveAmount} ${moveAmount === 1 ? 'army' : 'armies'}.${militia ? ' Militia Posts added one army.' : ''}`);
+    return true;
   };
 
   const handleGameLoopClick = (clickedTid) => {
     const s = latestRef.current;
-    if (s.pendingAdvance) return;
-    const clickedTerr = s.territories.find(t => t.id === clickedTid);
-    if (!clickedTerr) return;
-
+    if (s.pendingTransfer) return;
+    const clicked = s.territories.find(t => t.id === clickedTid);
+    if (!clicked) return;
+    const friendly = clicked.owner === s.currentPlayer;
     if (s.turnSubPhase === SUB_PHASES.REINFORCE || s.turnSubPhase === SUB_PHASES.SPOILS) {
-      if (clickedTerr.owner === s.currentPlayer) placeReinforcement(clickedTid, s.currentPlayer);
+      if (friendly) placeReinforcement(clickedTid, s.currentPlayer);
       return;
     }
+    if (s.turnSubPhase !== SUB_PHASES.ATTACK && s.turnSubPhase !== SUB_PHASES.FORTIFY) return;
 
-    if (s.turnSubPhase === SUB_PHASES.ATTACK) {
-      if (s.selectedTerritoryId === clickedTid) {
-        setSelectedTerritoryId(null);
-        commit({ selectedTerritoryId: null });
+    const sourceId = s.selectedTerritoryId;
+    if (sourceId !== null && sourceId !== clickedTid) {
+      if (friendly && handleMove(sourceId, clickedTid, { offerChoice: !autoplay })) {
+        if (!latestRef.current.pendingTransfer) finishFortify();
         return;
       }
-      if (s.selectedTerritoryId === null) {
-        if (clickedTerr.owner === s.currentPlayer && clickedTerr.units > 1) {
-          setSelectedTerritoryId(clickedTid);
-          commit({ selectedTerritoryId: clickedTid });
-        }
+      if (!friendly && s.turnSubPhase === SUB_PHASES.ATTACK) {
+        handleAttack(sourceId, clickedTid, s.currentPlayer);
         return;
-      }
-
-      const neighbors = s.adjacencyMap[s.selectedTerritoryId] || [];
-      if (neighbors.includes(clickedTid) && clickedTerr.owner !== s.currentPlayer) {
-        handleAttack(s.selectedTerritoryId, clickedTid, s.currentPlayer);
-        return;
-      }
-      if (clickedTerr.owner === s.currentPlayer && clickedTerr.units > 1) {
-        setSelectedTerritoryId(clickedTid);
-        commit({ selectedTerritoryId: clickedTid });
-      }
-      return;
-    }
-
-    if (s.turnSubPhase === SUB_PHASES.FORTIFY) {
-      if (s.selectedTerritoryId === clickedTid) {
-        setSelectedTerritoryId(null);
-        commit({ selectedTerritoryId: null });
-        return;
-      }
-      if (s.selectedTerritoryId === null) {
-        if (clickedTerr.owner === s.currentPlayer && clickedTerr.units > 1) {
-          setSelectedTerritoryId(clickedTid);
-          commit({ selectedTerritoryId: clickedTid });
-        }
-        return;
-      }
-      const raceId = raceIdOf(s.playerProfiles, s.currentPlayer);
-      const source = s.territories.find(t => t.id === s.selectedTerritoryId);
-      const reachable = source ? fortifyTargets(source, raceId, s.territories, s.adjacencyMap) : [];
-      if (reachable.includes(clickedTid) && clickedTerr.owner === s.currentPlayer) {
-        handleMove(s.selectedTerritoryId, clickedTid);
-        endTurn();
-      } else if (clickedTerr.owner === s.currentPlayer && clickedTerr.units > 1) {
-        setSelectedTerritoryId(clickedTid);
-        commit({ selectedTerritoryId: clickedTid });
-      } else {
-        setSelectedTerritoryId(null);
-        commit({ selectedTerritoryId: null });
       }
     }
+    const selected = friendly && clicked.units > 1 && sourceId !== clickedTid ? clickedTid : null;
+    setSelectedTerritoryId(selected);
+    commit({ selectedTerritoryId: selected });
   };
 
   const handleTerritoryClick = (tId) => {
@@ -1096,11 +1069,10 @@ export const useGameLogic = (config, { autoplay = false, suspendAutoplay = false
     if (pausedAt.current !== null) return;
     if (s.currentPlayer !== s.humanPlayerId) return;
     if (s.gamePhase !== PHASES.GAME_LOOP) return;
-    if (s.pendingAdvance || playerMustPlace(s)) return;
+    if (s.pendingTransfer || playerMustPlace(s)) return;
 
     if (s.turnSubPhase === SUB_PHASES.REINFORCE || s.turnSubPhase === SUB_PHASES.SPOILS) return;
-    if (s.turnSubPhase === SUB_PHASES.ATTACK) goToFortify();
-    else if (s.turnSubPhase === SUB_PHASES.FORTIFY) endTurn();
+    finishFortify();
   };
 
   const handleTimeout = () => {
@@ -1109,8 +1081,8 @@ export const useGameLogic = (config, { autoplay = false, suspendAutoplay = false
       confirmHeadquarters(true);
       return;
     }
-    if (s.gamePhase === PHASES.GAME_OVER || s.pendingAdvance) return;
-    if (playerMustPlace(s)) return;
+    if (s.gamePhase === PHASES.GAME_OVER) return;
+    if (s.pendingTransfer || playerMustPlace(s)) return;
     if (s.gamePhase === PHASES.GAME_LOOP && s.turnSubPhase === SUB_PHASES.ATTACK) {
       if (playerHasAttack(s, s.currentPlayer)) {
         const now = Date.now();
@@ -1228,10 +1200,7 @@ export const useGameLogic = (config, { autoplay = false, suspendAutoplay = false
     const tick = () => {
       if (pausedAt.current !== null) return;
       const current = latestRef.current;
-      if (current.pendingAdvance) {
-        setTimeLeft(null);
-        return;
-      }
+      if (current.pendingTransfer) return;
       if (current.turnStartTime !== turnStartTime || current.currentPlayer !== currentPlayer
         || current.gamePhase !== gamePhase || current.turnSubPhase !== turnSubPhase) return;
       const now = Date.now();
@@ -1297,12 +1266,16 @@ export const useGameLogic = (config, { autoplay = false, suspendAutoplay = false
     || (gamePhase === PHASES.GAME_LOOP && (turnSubPhase === SUB_PHASES.REINFORCE || turnSubPhase === SUB_PHASES.SPOILS)))) {
     claimableIds = territories.filter(t => t.owner === humanPlayerId).map(t => t.id);
   }
+  let transferIds = [];
   if (humanTurn && selected && gamePhase === PHASES.GAME_LOOP) {
+    if (turnSubPhase === SUB_PHASES.ATTACK || turnSubPhase === SUB_PHASES.FORTIFY) {
+      transferIds = fortifyTargets(selected, raceIdOf(playerProfiles, humanPlayerId), territories, adjacencyMap);
+    }
     if (turnSubPhase === SUB_PHASES.ATTACK) {
       claimableIds = (adjacencyMap[selected.id] || []).filter(id => territories.some(t => t.id === id && t.owner !== humanPlayerId));
     }
     if (turnSubPhase === SUB_PHASES.FORTIFY) {
-      claimableIds = fortifyTargets(selected, raceIdOf(playerProfiles, humanPlayerId), territories, adjacencyMap);
+      claimableIds = transferIds;
     }
   }
 
@@ -1335,9 +1308,10 @@ export const useGameLogic = (config, { autoplay = false, suspendAutoplay = false
       paused,
       claimAdjacentOnly,
       claimableIds,
+      transferIds,
       commandScore,
       winnerId,
-      pendingAdvance,
+      pendingTransfer,
       commandPosts: setupRules.commandPosts
     },
     actions: {
@@ -1346,8 +1320,8 @@ export const useGameLogic = (config, { autoplay = false, suspendAutoplay = false
       pause,
       resume,
       nextPhase,
-      setAdvance,
-      confirmAdvance,
+      confirmTransfer,
+      cancelTransfer,
       callSupplyDrop: () => callSupplyDrop(humanPlayerId)
     }
   };
