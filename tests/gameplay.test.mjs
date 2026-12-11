@@ -3,8 +3,10 @@ import { createRequire } from 'node:module';
 import { test } from 'node:test';
 import { RACES } from '../src/constants/races.js';
 import { getClaimOptions, resolveOpeningPicks } from '../src/utils/openingSetup.js';
+import { TERRITORY_UPGRADES, buildingSupply, connectedDepots, territoryBuilds, upgradeBlock } from '../src/utils/territoryUpgrades.js';
+import { TERRAIN } from '../src/utils/terrain.js';
 import { roundSpoils } from '../src/utils/roundSpoils.js';
-import { comebackPercent, resolveCombatRoll } from '../src/utils/combatDice.js';
+import { comebackPercent, mountainAttackMinimum, resolveCombatRoll } from '../src/utils/combatDice.js';
 
 // Use Vite's bundler so this test needs no additional renderer dependency.
 // The hook runs against a deterministic state/effect harness and a fake clock.
@@ -378,6 +380,51 @@ test('mountains, farmland, woods and marshes compose with the dice and economy r
   assert.deepEqual(roll.attackerDice, [6, 6]);
   assert.equal(roll.huntingBonus, 1);
   assert.equal(roll.attackerWon[0], true);
+});
+
+test('terrain offers distinct legal builds and upgrade effects respect supply and combat rules', () => {
+  for (const terrain of Object.keys(TERRAIN)) {
+    const builds = territoryBuilds(terrain);
+    assert.equal(new Set(builds).size, builds.length);
+    assert.ok(builds.length >= 4 && builds.length <= 8);
+    for (const kind of builds) assert.equal(upgradeBlock({ terrain, units: 13 }, kind, false), null);
+  }
+  const territories = [
+    { id: 1, owner: 1, isHeadquarters: true },
+    { id: 2, owner: 1, terrain: 'farmland', upgrade: 'farm' },
+    { id: 3, owner: 2, terrain: 'hills', upgrade: 'highCamp' },
+    { id: 4, owner: 1, terrain: 'badlands', upgrade: 'cistern' }
+  ];
+  assert.deepEqual(connectedDepots(1, territories, { 1: [2], 2: [1, 3], 3: [2, 4], 4: [3] }), [2]);
+  assert.ok(upgradeBlock({ terrain: 'forest', units: 7 }, 'farm', false));
+  const stable = { id: 2, owner: 1, terrain: 'farmland', upgrade: 'stable' };
+  const stableMap = [territories[0], stable, ...territories.slice(2)];
+  assert.deepEqual(connectedDepots(1, stableMap, { 1: [2], 2: [1] }), []);
+  assert.deepEqual(connectedDepots(1, stableMap, { 1: [2], 2: [1, 3] }), [2]);
+  assert.ok(upgradeBlock({ id: 5, owner: 1, terrain: 'farmland', units: 13 }, 'stable', false, stableMap));
+  const roll = (source, target, values) => resolveCombatRoll({
+    source: { units: 2, ...source }, target: { units: 1, ...target },
+    random: () => (values.shift() - 0.5) / 6
+  });
+  assert.equal(roll({ upgradeAttack: 1 }, {}, [3, 3]).defLoss, 1);
+  const guarded = roll({}, { watchtowerReady: true, upgrade: 'stockade' }, [4, 2, 5]);
+  assert.equal(guarded.watchtowerReroll, true);
+  assert.equal(guarded.attLoss, 1);
+});
+
+test('a lone mountain defender survives a split roll and falls only if both dice lose', () => {
+  const target = { terrain: 'hills', units: 1, owner: 2 };
+  const source = { terrain: 'plains', units: 4, owner: 1 };
+  const fight = rolls => resolveCombatRoll({ source, target, random: () => (rolls.shift() - 0.5) / 6 });
+  assert.equal(defendingDiceCount(target), 2);
+  assert.equal(mountainAttackMinimum(target, 'human'), 4);
+  assert.equal(mountainAttackMinimum(target, 'titan'), 5);
+  const split = fight([6, 2, 5, 3]);
+  assert.deepEqual([split.attLoss, split.defLoss], [1, 0]);
+  const sweep = fight([6, 5, 4, 3]);
+  assert.deepEqual([sweep.attLoss, sweep.defLoss], [0, 1]);
+  const held = fight([4, 3, 4, 3]);
+  assert.deepEqual([held.attLoss, held.defLoss], [2, 0]);
 });
 
 test('spoils distinguish no combat, failed attacks, and capped captures', () => {
@@ -948,11 +995,15 @@ test('guided practice demonstrates Muster, one airdrop, and victory', async () =
     assert.equal(state().territories.find(t => t.id === 2).units, 3);
     assert.equal(lesson().step, 3);
     const depotSite = redPicks[1];
+    assert.equal(lesson().action, "practice-upgrade");
+    assert.equal(lesson().highlight, depotSite);
+    assert.equal(lesson().target, undefined);
     assert.equal(state().territories.find(t => t.id === depotSite).units, 4);
     act('buildTerritoryUpgrade', depotSite, 'depot');
     assert.equal(state().territories.find(t => t.id === depotSite).units, 1);
     assert.equal(state().territories.find(t => t.id === depotSite).upgrade, 'depot');
     assert.equal(state().reinforcementForecast.depotBonus, 1);
+    assert.equal(lesson().target, campId);
     while (state().turnSubPhase === 'REINFORCE') follow();
     assert.equal(lesson().step, 4);
     follow();
@@ -1003,9 +1054,16 @@ test('guided practice demonstrates Muster, one airdrop, and victory', async () =
       assert.equal(state().supply.drops.length, 0);
     }
     assert.equal(state().winnerId, 2);
+    const totals = state().finalStats;
+    assert.ok(totals[2].captures > 0);
+    assert.ok(totals[2].attacks >= totals[2].captures);
+    assert.ok(totals[1].losses > 0);
+    assert.ok(totals[2].turns > 0);
+    const elapsed = state().elapsedTime;
     assert.equal(state().gamePhase, 'GAME_OVER');
     assert.equal(lesson().step, 10);
     advance(60000);
+    assert.equal(state().elapsedTime, elapsed);
     assert.equal(lesson().step, 10);
   }
 });
@@ -1019,4 +1077,113 @@ test('equipped Muster supplies the HQ once per cooldown even with airdrops disab
   assert.equal(state().supply.hqReady[1], 6);
   act('useHQAbility');
   assert.equal(state().territories[0].units, 43);
+});
+
+test('race buildings respect terrain, owner, supply and capture windows', () => {
+  const signatures = Object.entries(TERRITORY_UPGRADES).filter(([, item]) => item.race);
+  assert.equal(new Set(signatures.map(([, item]) => item.race)).size, 14);
+  for (const [kind, item] of signatures) {
+    for (const terrain of Object.keys(TERRAIN)) {
+      const choices = territoryBuilds(terrain, item.race);
+      assert.ok(choices.length <= 9);
+      assert.equal(choices.includes(kind), item.terrains.includes(terrain));
+      const tile = { terrain, units: 14, newFront: true };
+      assert.ok(upgradeBlock(tile, kind, false, [], 'other'));
+      assert.equal(!upgradeBlock(tile, kind, false, [], item.race), item.terrains.includes(terrain));
+    }
+  }
+  const grove = { id: 1, owner: 1, terrain: 'forest', upgrade: 'grove' };
+  const marsh = { id: 2, owner: 1, terrain: 'marsh' };
+  assert.equal(buildingSupply(grove, [grove, marsh], { 1: [2] }), 4);
+  assert.equal(buildingSupply(grove, [grove, { ...marsh, owner: 2 }], { 1: [2] }), 0);
+  assert.ok(upgradeBlock({ terrain: 'bridge', units: 6 }, 'beachDepot', false, [], 'vanguard'));
+});
+
+test('a Relay Camp adds one friendly fortification step without stacking', () => {
+  const board = line(8, id => ({ owner: id < 7 ? 1 : 2, units: id === 0 ? 10 : 1,
+    terrain: 'plains', upgrade: [1, 3].includes(id) ? 'relay' : undefined }));
+  reset({ initialMapData: board, demoRaces: ['nomad'], demoStartInCombat: true }, { autoplay: true });
+  act('handleTerritoryClick', 0);
+  assert.ok(state().transferIds.includes(5));
+  assert.ok(!state().transferIds.includes(6));
+});
+
+test('Bastion absorbs a single loss while ready', () => {
+  for (const militiaReady of [true, false]) {
+    const rolls = [.99, 0];
+    const result = resolveCombatRoll({ source: { units: 2 }, target: { units: 1, upgrade: 'bastion', militiaReady },
+      random: () => rolls.shift() });
+    assert.equal(result.defLoss, militiaReady ? 0 : 1);
+  }
+});
+
+test('campaign gates sequential victories independently of replays and skirmishes', async () => {
+  const { STAGES, canLaunch, afterVictory } = await import('../src/maps/campaign.js');
+  let count = 0;
+  assert.ok(canLaunch(undefined, 0));
+  for (const stage of STAGES) {
+    assert.ok(canLaunch(count, stage.index));
+    assert.ok(!canLaunch(count, stage.index + 1));
+    assert.equal(afterVictory(count, undefined), count);
+    assert.equal(afterVictory(count, stage.index + 1), count);
+    count = afterVictory(count, stage.index);
+    assert.equal(count, stage.index + 1);
+    assert.equal(afterVictory(count, stage.index), count);
+    assert.ok(canLaunch(count, 0));
+  }
+  assert.ok(!canLaunch(count, STAGES.length));
+});
+
+test('campaign stages generate playable maps from two to six commanders', async () => {
+  const { STAGES } = await import('../src/maps/campaign.js');
+  const result = await build({ entryPoints: ['src/maps/campaignMatch.js'], bundle: true,
+    platform: 'node', write: false, format: 'esm' });
+  const { campaignMatch } = await import('data:text/javascript;base64,' + Buffer.from(result.outputFiles[0].text).toString('base64'));
+  const previous = Math.random;
+  Math.random = seededRandom(123);
+  try {
+    assert.deepEqual([...new Set(STAGES.map(s => s.bots))], [1,2,3,4,5]);
+    for (const stage of STAGES) {
+      const match = campaignMatch(stage, 'human');
+      const { territories } = match.initialMapData;
+      assert.ok(territories.length > stage.bots, stage.name);
+      assert.equal(territories.filter(t => t.isCommandPost).length, match.commandPosts ? 3 : 0);
+      reset(match);
+      assert.equal(Object.keys(state().playerProfiles).length, stage.bots + 1);
+      const first = state().territories[0].id;
+      act('handleTerritoryClick', first);
+      advance(3000);
+      assert.ok(state().territories.some(t => t.owner > 1), stage.name);
+    }
+  } finally { Math.random = previous; }
+});
+
+test('elite campaign bots prioritize capture points and avoid exposing headquarters', async () => {
+  const { campaignStrategy } = await import('../src/utils/campaignStrategy.js');
+  const home = { id: 0, owner: 2, units: 6, isHeadquarters: true };
+  const point = { id: 1, owner: 1, units: 2, isCommandPost: true };
+  const easy = { id: 2, owner: 1, units: 1 };
+  const threat = { id: 3, owner: 1, units: 6 };
+  const board = { territories: [home, point, easy, threat], adjacencyMap: { 0: [1,2,3] }, commandScore: { 1: 4 } };
+  const elite = campaignStrategy(board, 2, 9);
+  assert.ok(elite.claim(1) > elite.claim(2));
+  assert.ok(elite.attack(home, point) > elite.attack(home, easy));
+  assert.ok(elite.attack(home, easy) < 0);
+  assert.ok(campaignStrategy(board, 2, 1).attack(home, easy) > 0);
+});
+
+test('every campaign hex is a unique level touching the previous level', async () => {
+  const { STAGES, savedProgress } = await import('../src/maps/campaign.js');
+  assert.equal(STAGES.length, 399);
+  assert.equal(new Set(STAGES.map(s => [s.x, s.y].join(','))).size, 399);
+  for (const stage of STAGES.slice(1)) {
+    const previous = STAGES[stage.index - 1];
+    const distance = Math.hypot(previous.x - stage.x, previous.y - stage.y);
+    assert.ok(distance > 39 && distance <= 40, 'Level ' + (stage.index + 1));
+    assert.ok(stage.bots >= previous.bots);
+  }
+  for (let count = 0; count <= 10; count++) {
+    assert.equal(savedProgress({ campaignCleared: count }), STAGES.filter(s => s.chapter < count).length);
+  }
+  assert.equal(savedProgress({ campaignCleared: 1, campaignHexes: 38 }), 38);
 });
