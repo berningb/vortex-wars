@@ -54,7 +54,7 @@ export default function BoardDice({ result, playerName }) {
             <h2>{label}<span>{playerName(player)}</span></h2>
             <div className="board-roll-dice">
               {dice.map((value, index) => (
-                <Die key={index} value={value} bonus={side === 0 && index === 0 ? result.huntingBonus : 0}
+                <Die key={index} value={value} bonus={side === 0 && index === 0 ? (result.huntingBonus ?? 0) + (result.upgradeAttack ?? 0) : 0}
                   won={index < result.attackerWon.length ? result.attackerWon[index] === (side === 0) : undefined}
                   index={index * 2 + side} />
               ))}

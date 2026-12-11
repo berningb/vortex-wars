@@ -6,7 +6,7 @@ export const TERRAIN = {
   },
   hills: {
     label: 'Mountains', color: '#56576a', defenseThreshold: 2, supply: 0,
-    description: 'Two defense dice with two armies. Connects your land but adds zero to reinforcement totals.'
+    description: 'Even one defender rolls two dice. The attacker must win both comparisons to defeat a lone defender. Adds zero reinforcement supply.'
   },
   farmland: {
     label: 'Farmland', color: '#8b754c', supply: 2,

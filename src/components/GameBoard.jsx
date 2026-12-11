@@ -4,6 +4,7 @@ import { PLAYER_COLORS } from '../constants/playerColors';
 import { TERRAIN } from '../utils/terrain';
 import MapRouteArtwork from './MapRouteArtwork';
 import { seaRoutes } from '../utils/mapRoutes';
+import { TERRITORY_UPGRADES } from '../utils/territoryUpgrades';
 import TerrainArtwork from './TerrainArtwork';
 import ArmyBadge from './ArmyBadge';
 
@@ -65,7 +66,7 @@ function makeTerritoryPaths(edges) {
   }));
 }
 
-const GameBoard = ({ gameState, onHexClick, onInspectTerritory, onTerritoryMenu, menuTerritoryId, playerColorMap, mapSize, combatHighlight, combatPreview, decorative = false, showTerrain = false, trainingTargets, trainingHighlight, revealTrainingPost = false, hideTrainingPost = false, fitZoom = 1 }) => {
+const GameBoard = ({ gameState, onHexClick, onInspectTerritory, onTerritoryMenu, menuTerritoryId, playerColorMap, mapSize, combatHighlight, combatPreview, decorative = false, raisedBoard = false, showTerrain = false, trainingTargets, trainingHighlight, revealTrainingPost = false, hideTrainingPost = false, fitZoom = 1 }) => {
   const { visualHexes, territories, selectedTerritoryId, playerProfiles, routes, supply } = gameState;
   const shownAttack = combatHighlight || combatPreview;
   const containerRef = useRef(null);
@@ -76,6 +77,9 @@ const GameBoard = ({ gameState, onHexClick, onInspectTerritory, onTerritoryMenu,
   const [hexSize, setHexSize] = useState(3);
   
   // Zoom & Pan State
+  const [raised, setRaised] = useState(raisedBoard);
+  const tabletop = decorative ? raisedBoard : raised;
+  const pitch = tabletop ? .74 : 1;
   const [zoom, setZoom] = useState(fitZoom);
   const [pan, setPan] = useState({ x: 0, y: 0 });
   const [isDragging, setIsDragging] = useState(false);
@@ -309,6 +313,22 @@ const GameBoard = ({ gameState, onHexClick, onInspectTerritory, onTerritoryMenu,
   }, [visualHexes, hexMap, hexSize]);
 
   const territoryPaths = useMemo(() => makeTerritoryPaths(boundaryEdges), [boundaryEdges]);
+  // Only the two forward-facing perimeter edges need vertical faces.
+  const boardSides = useMemo(() => {
+    if (!tabletop) return null;
+    const depth = hexSize * .48;
+    return boundaryEdges.map(({ x1, y1, x2, y2, territoryIds }, i) => {
+      if (territoryIds[1] != null || x2 - x1 < hexSize * .1) return null;
+      return (
+        <g key={i}>
+          <path d={`M${x1} ${y1} L${x2} ${y2} v${depth} L${x1} ${y1 + depth}Z`}
+            fill={y2 > y1 ? '#123261' : '#081c3d'} stroke="#04102a" strokeWidth={hexSize * .025} />
+          <line x1={x1} x2={x2} y1={y1 + depth * .8} y2={y2 + depth * .8}
+            stroke="#2683de" strokeWidth={hexSize * .045} />
+        </g>
+      );
+    });
+  }, [boundaryEdges, hexSize, tabletop]);
   const outlinePath = territoryId => territoryPaths.get(territoryId) || '';
 
   // ZOOM & PAN HANDLERS
@@ -338,9 +358,9 @@ const GameBoard = ({ gameState, onHexClick, onInspectTerritory, onTerritoryMenu,
     setIsDragging(true);
     const { clientWidth, clientHeight } = event.currentTarget;
     if (!clientWidth || !clientHeight) return;
-    const scale = Math.max(baseViewBox.w / clientWidth, baseViewBox.h / clientHeight) / zoom;
+    const scale = Math.max(baseViewBox.w / clientWidth, baseViewBox.h * pitch / clientHeight) / zoom;
     const dx = (event.clientX - start.x) * scale;
-    const dy = (event.clientY - start.y) * scale;
+    const dy = (event.clientY - start.y) * scale / pitch;
     drag.current = { ...start, x: event.clientX, y: event.clientY, moved: true };
     setPan(previous => ({ x: previous.x + dx, y: previous.y + dy }));
   };
@@ -371,8 +391,8 @@ const GameBoard = ({ gameState, onHexClick, onInspectTerritory, onTerritoryMenu,
     const currentX = baseViewBox.x + (baseViewBox.w - currentW) / 2 - pan.x;
     const currentY = baseViewBox.y + (baseViewBox.h - currentH) / 2 - pan.y;
 
-    return `${currentX} ${currentY} ${currentW} ${currentH}`;
-  }, [baseViewBox, zoom, pan]);
+    return `${currentX} ${currentY * pitch} ${currentW} ${currentH * pitch}`;
+  }, [baseViewBox, zoom, pan, pitch]);
 
 
   return (
@@ -390,12 +410,14 @@ const GameBoard = ({ gameState, onHexClick, onInspectTerritory, onTerritoryMenu,
     >
       {/* Zoom Controls Overlay */}
       {!decorative && <div className="board-controls">
+        <button aria-pressed={raised} onClick={() => setRaised(value => !value)}>Raised</button>
         <button aria-label="Zoom in" onClick={() => setZoom(z => Math.min(z + 0.5, 5))}>+</button>
         <button aria-label="Zoom out" onClick={() => setZoom(z => Math.max(z - 0.5, 0.5))}>−</button>
         <button onClick={() => { setZoom(fitZoom); setPan({x:0,y:0}); }}>Fit</button>
       </div>}
 
       <HexGrid width="100%" height="100%" viewBox={currentViewBox}>
+        <g transform={`scale(1 ${pitch})`}>
         <Layout size={{ x: hexSize, y: hexSize }} flat={false} spacing={1.0} origin={{ x: 0, y: 0 }}>
           {/* 0. Territory Skin Patterns */}
           <defs>
@@ -477,6 +499,18 @@ const GameBoard = ({ gameState, onHexClick, onInspectTerritory, onTerritoryMenu,
             })}
           </defs>
 
+          {tabletop && (
+            <g pointerEvents="none" aria-hidden="true">
+              <defs>
+                <linearGradient id={boardId + '-bevel'} x2="0" y2="1">
+                  <stop stopColor="#adeaff" stopOpacity=".18" />
+                  <stop offset=".5" stopColor="#457acd" stopOpacity=".04" />
+                  <stop offset="1" stopColor="#010a22" stopOpacity=".23" />
+                </linearGradient>
+              </defs>
+              {boardSides}
+            </g>
+          )}
           <g className="territory-fills" pointerEvents="none">
             {territories.map(territory => {
               const path = territoryPaths.get(territory.id);
@@ -488,7 +522,8 @@ const GameBoard = ({ gameState, onHexClick, onInspectTerritory, onTerritoryMenu,
               const overlay = pattern?.skinId === 'territory-default' ? color : paint;
               return (
                 <g key={territory.id}>
-                  <path d={path} fill={terrain?.color || paint} fillRule="evenodd" />
+                  <path d={path} fill={terrain?.color || (tabletop && !territory.owner ? '#1c3b64' : paint)} fillRule="evenodd" />
+                  {tabletop && <path d={path} fill={`url(#${boardId}-bevel)`} fillRule="evenodd" />}
                   {terrain && territory.owner > 0 && (
                     <path d={path} fill={overlay} fillOpacity=".56" fillRule="evenodd" />
                   )}
@@ -537,7 +572,7 @@ const GameBoard = ({ gameState, onHexClick, onInspectTerritory, onTerritoryMenu,
             );
           })}
           
-          {showTerrain && hexSize * zoom >= 7 && <TerrainArtwork visualHexes={visualHexes} hexSize={hexSize} />}
+          {showTerrain && hexSize * zoom >= (tabletop ? 5 : 7) && <TerrainArtwork visualHexes={visualHexes} hexSize={hexSize} />}
 
           {showTerrain && (
             <g className="terrain-ownership" pointerEvents="none">
@@ -570,12 +605,16 @@ const GameBoard = ({ gameState, onHexClick, onInspectTerritory, onTerritoryMenu,
           ))}
 
           {/* 2. Render Territory Perimeter Borders */}
-          <g stroke="#374151" strokeWidth="2" strokeLinecap="round" fill="none">
+          <g stroke={tabletop ? '#071528' : '#374151'} strokeWidth={tabletop ? hexSize * .13 : 2} strokeLinecap="round" fill="none">
               {boundaryEdges.map((edge, i) => (
                   <line key={`edge-${i}`} x1={edge.x1} y1={edge.y1} x2={edge.x2} y2={edge.y2} className="pointer-events-none" />
               ))}
           </g>
           
+          {tabletop && <g fill="none" stroke="#89d9ff" strokeOpacity=".58" strokeWidth={hexSize * .045}
+            transform={`translate(0 ${hexSize * .06})`} pointerEvents="none">
+            {territories.map(t => <path key={t.id} d={outlinePath(t.id)} />)}
+          </g>}
           <MapRouteArtwork routes={routes} boundaryEdges={boundaryEdges} hexSize={hexSize} />
 
           {territories.filter(territory => territory.isCommandPost && (!trainingTargets || (gameState.openingPhase === 'done' && !hideTrainingPost))).map(territory => (
@@ -628,7 +667,7 @@ const GameBoard = ({ gameState, onHexClick, onInspectTerritory, onTerritoryMenu,
           {/* 4. Render Unit Counts */}
           {Object.entries(textPositions).map(([tId, pos]) => {
             if (!territoryLookup[tId]?.isCommandPost || (trainingTargets && (gameState.openingPhase !== 'done' || hideTrainingPost))) return null;
-            const scale = hexSize / 22;
+            const scale = hexSize / (tabletop && decorative ? 14 : 22);
             const shiftX = pos.units > 0 ? -hexSize * 0.62 : 0;
             const shiftY = pos.units > 0 ? -hexSize * 0.58 : -hexSize * 0.05;
             return (
@@ -650,7 +689,7 @@ const GameBoard = ({ gameState, onHexClick, onInspectTerritory, onTerritoryMenu,
               if (pos.units <= 0) return null;
               
               const profile = playerProfiles && playerProfiles[pos.owner];
-              const upgrade = territoryLookup[Number(tId)]?.upgrade;
+              const upgrade = TERRITORY_UPGRADES[territoryLookup[Number(tId)]?.upgrade];
               const emblem = profile?.race?.emblem;
               const size = hexSize * 1.15;
               const shape = profile?.selectedSkins?.shape;
@@ -672,13 +711,18 @@ const GameBoard = ({ gameState, onHexClick, onInspectTerritory, onTerritoryMenu,
                       )}
 
                       {upgrade && (
-                        <g transform={'translate(' + size * .55 + ' ' + size * .35 + ') scale(' + size / 42 + ')'}>
-                          <title>{upgrade === 'depot' ? 'Depot' : 'Watchtower'}</title>
-                          <circle r="7" fill="#16252b" stroke="#eac986" />
-                          <path d={upgrade === 'depot' ? 'M0-4V4M-4 0H4' : 'M-4-4V-1H4V-4M-3-1V4H3V-1'}
-                            fill="none" stroke="#eac986" strokeWidth="1.5" />
+                        <g>
+                          <title>{upgrade.name + ' / ' + upgrade.description}</title>
+                          <ellipse cx={size * .91} cy={-size * .22} rx={size * .33} ry={size * .12} fill="#0c1116" opacity=".36" />
+                          <image href={'/board-pieces/' + upgrade.art + '.png'}
+                            x={size * .48} y={-size * 1.05} width={size * .86} height={size * .86}
+                            preserveAspectRatio="xMidYMax meet" />
+                          <text x={size * .91} y={-size * 1.12} textAnchor="middle"
+                            fill="#ffdc88" stroke="#171510" strokeWidth={size * .045} paintOrder="stroke"
+                            fontSize={size * .24} fontWeight="800">{upgrade.label}</text>
                         </g>
                       )}
+
                       {!emblem && <text
                         x="0"
                         y="0"
@@ -709,6 +753,7 @@ const GameBoard = ({ gameState, onHexClick, onInspectTerritory, onTerritoryMenu,
           })}
 
         </Layout>
+        </g>
       </HexGrid>
       <style>{`
         .game-board-preview.is-panning, .game-board-preview.is-panning * { cursor: grabbing; }
