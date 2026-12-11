@@ -12,14 +12,16 @@ import BoardDice from './BoardDice';
 import { PLAYER_COLORS } from '../constants/playerColors';
 import { mountainAttackMinimum } from '../utils/combatDice';
 import { defendingDiceCount, useGameLogic } from '../hooks/useGameLogic';
-import { buildingSupply, connectedDepots, TERRITORY_UPGRADES, territoryBuilds, upgradeBlock } from '../utils/territoryUpgrades';
+import { buildingFamilies, buildingSupply, connectedDepots, TERRITORY_UPGRADES, nextTerritoryBuilds, upgradeBlock } from '../utils/territoryUpgrades';
 import { TERRAIN } from '../utils/terrain';
 import { advanceAllocation } from '../utils/commandPosts';
 import { useAccount } from '../account/AccountContext';
 import { titleName, victoryGold } from '../account/catalog';
-import { getHQAbility, HQ_MUSTER } from '../utils/hqAbilities';
+import { getHQAbility, HQ_AIRDROP } from '../utils/hqAbilities';
 import { PRACTICE_RACE_IDS, practiceLesson } from '../maps/training';
 import './match.css';
+import './board-hud.css';
+import PlayerAvatar from './PlayerAvatar';
 
 const TURN_PHASES = [['REINFORCE', 'Reinforce'], ['ATTACK', 'Attack / Transfer'], ['SPOILS', 'Spoils']];
 
@@ -221,6 +223,7 @@ function Skirmish({ gameConfig, onLeave, onRematch, matchNumber, onPracticeCompl
   const { awardVictory } = useAccount();
   const [showResults, setShowResults] = useState(true);
   const [reward, setReward] = useState(0);
+  const [iso, setIso] = useState(gameConfig?.raisedBoard ?? true);
   const [showRoster, setShowRoster] = useState(false);
   const [territoryMenu, setTerritoryMenu] = useState(null);
   const [inspectedId, setInspectedId] = useState(null);
@@ -280,12 +283,15 @@ function Skirmish({ gameConfig, onLeave, onRematch, matchNumber, onPracticeCompl
   const hasHQ = territories.some(t => t.owner === humanPlayerId && t.isHeadquarters);
   const ownAbility = getHQAbility(playerProfiles[humanPlayerId]?.hqAbility);
   const dropWait = supply ? Math.max(0, (supply.hqReady[humanPlayerId] || 1) - supply.round) : 0;
-  const airdropUnavailable = !state.supplyDropsEnabled ? 'Airdrops disabled'
+  const abilityUnavailable = ownAbility.id === HQ_AIRDROP && !state.supplyDropsEnabled ? 'Airdrops disabled'
     : dropWait ? 'Ready in ' + dropWait + (dropWait === 1 ? ' round' : ' rounds')
-      : !hasSupplyTarget ? 'No frontline target' : null;
+      : ownAbility.id === HQ_AIRDROP && !hasSupplyTarget ? 'No frontline target' : null;
   const inspectedDrop = supply?.drops.find(drop => drop.territoryId === inspected?.id);
   const playerRace = playerProfiles[humanPlayerId]?.race.id;
-  const menuBuilds = territoryBuilds(menuTerritory?.terrain, playerRace);
+  const menuBuilds = menuTerritory ? nextTerritoryBuilds(menuTerritory, playerRace) : [];
+  const menuTiers = menuTerritory?.upgrade
+    ? buildingFamilies(menuTerritory.terrain, playerRace).find(tiers => tiers.includes(menuTerritory.upgrade))
+    : undefined;
   const winningPlayer = isFinished ? winnerId : null;
   useEffect(() => {
     if (training || winningPlayer !== humanPlayerId) return;
@@ -301,14 +307,7 @@ function Skirmish({ gameConfig, onLeave, onRematch, matchNumber, onPracticeCompl
   const phases = isSetup ? setupPhases : TURN_PHASES;
   const activePhase = isSetup ? gamePhase : turnSubPhase === 'FORTIFY' ? 'ATTACK' : turnSubPhase;
 
-  return (
-    <div className={training ? "match-shell match-training" : "match-shell"}
-      onContextMenuCapture={event => event.preventDefault()}>
-      {training && <VortexScene />}
-      <header className="match-header">
-        {isFinished
-          ? <button className="match-button" onClick={() => setShowResults(true)}>Results</button>
-          : <button className="match-button" onClick={actions.pause}>Menu</button>}
+  const turnBar = <>
         <div className="match-turn" style={{ '--owner': PLAYER_COLORS[playerColorMap[currentPlayer]] }}>
           {stage && <strong className="campaign-location">{stage.index + 1} · {stage.name}</strong>}
           <span className="owner-dot" />
@@ -322,6 +321,32 @@ function Skirmish({ gameConfig, onLeave, onRematch, matchNumber, onPracticeCompl
             ))}
           </ol>
         )}
+  </>;
+  return (
+    <div data-view={training ? undefined : iso ? "iso" : "top"} className={training ? "match-shell match-training" : "match-shell"}
+      onContextMenuCapture={event => event.preventDefault()}>
+      {training && <VortexScene />}
+      <header className="match-header">
+        {isFinished
+          ? <button className="match-button" onClick={() => setShowResults(true)}>Results</button>
+          : <button className="match-button" onClick={actions.pause}>Menu</button>}
+        {training || !iso ? turnBar : null}
+        {!training && <nav className="players-strip" aria-label="Commanders">
+          {playerIds.map(id => {
+            const race = playerProfiles[id].race;
+            const owned = territories.filter(t => t.owner === id);
+            return <button key={id} aria-current={currentPlayer === id} title={playerName(id) + ' · ' + race.name}
+              style={{ '--owner': PLAYER_COLORS[playerColorMap[id]] }} onClick={() => setShowRoster(v => !v)}>
+              {id === humanPlayerId && account?.equipped?.avatar && account.equipped.avatar !== 'default'
+                ? <PlayerAvatar account={account}/> : <RaceMascot raceId={race.portraitId || race.id}/>}
+              <span><strong>{playerName(id)}</strong>{commandPosts ? (commandScore[id] || 0) + '/5' : owned.length + ' tiles'}</span>
+            </button>
+          })}
+        </nav>}
+        {!training && <div className="camera-switch" role="group" aria-label="Board view">
+          <button aria-pressed={!iso} onClick={() => {setIso(false); setTerritoryMenu(null);}}>Top down</button>
+          <button aria-pressed={iso} onClick={() => {setIso(true); setTerritoryMenu(null);}}>Isometric</button>
+        </div>}
         {!training && <button className="match-button roster-toggle" aria-expanded={showRoster} aria-controls="commander-roster"
           onClick={() => setShowRoster(open => !open)}>Commanders</button>}
       </header>
@@ -329,9 +354,15 @@ function Skirmish({ gameConfig, onLeave, onRematch, matchNumber, onPracticeCompl
       <div className="match-body">
         <main className="match-map" data-board={gameConfig?.boardBackground || 'bg-standard'} aria-label="Territory map"
           onClick={placementNotice ? actions.acknowledgePracticeNotice : undefined}>
+          {!training && <svg className="board-ocean" width="100%" height="100%" aria-hidden="true">
+            <defs><pattern id="open-sea" width="580" height="580" patternUnits="userSpaceOnUse" viewBox="0 0 100 100">
+              <image href="/materials.png" x="-1" y="-1" width="204" height="204"/>
+            </pattern></defs>
+            <rect width="100%" height="100%" fill="url(#open-sea)"/>
+          </svg>}
           <div className="match-board-stage">
             <GameBoard onTerritoryMenu={(id, x, y) => setTerritoryMenu({ id, x, y })}
-              menuTerritoryId={territoryMenu?.id} raisedBoard={gameConfig?.raisedBoard ?? true} fitZoom={training ? .88 : 1} gameState={state} onHexClick={clickTerritory} trainingTargets={training ? (upgradeLesson ? [lesson.highlight] : trainingTargets) : undefined}
+              menuTerritoryId={territoryMenu?.id} raisedBoard={iso} onViewChange={training ? undefined : setIso} fitZoom={training ? .88 : 1} gameState={state} onHexClick={clickTerritory} trainingTargets={training ? (upgradeLesson ? [lesson.highlight] : trainingTargets) : undefined}
               trainingHighlight={lesson?.highlight ?? paidDropId} revealTrainingPost={lesson?.action === 'reveal-post'} hideTrainingPost={!!state.trainingNotice?.final && lesson?.action !== 'reveal-post'}
               onInspectTerritory={setInspectedId} playerColorMap={playerColorMap}
               mapSize={gameConfig?.mapSize} combatHighlight={showBattle ? lastCombatResult : null} combatPreview={lesson?.attackPreview}
@@ -366,7 +397,10 @@ function Skirmish({ gameConfig, onLeave, onRematch, matchNumber, onPracticeCompl
                   <p>{menuTerritory.owner ? playerName(menuTerritory.owner) : 'Unclaimed'} · {menuTerritory.units} armies</p>
                   <p>{menuTerrain.label} · {(menuTerrain.supply ?? 1) + buildingSupply(menuTerritory, territories, state.adjacencyMap)} supply</p>
                   <p className="territory-wheel-description">{menuTerrain.description}</p>
-                  {menuTerritory.upgrade && <strong>{TERRITORY_UPGRADES[menuTerritory.upgrade].name}</strong>}
+                  {menuTerritory.upgrade && <>
+                    <strong>{TERRITORY_UPGRADES[menuTerritory.upgrade].name}</strong>
+                    {menuTiers?.length > 1 && <p>Tier {menuTiers.indexOf(menuTerritory.upgrade) + 1} of {menuTiers.length}</p>}
+                  </>}
                 </div>
                 {humanTurn && menuTerritory.owner === humanPlayerId && isHQSelection
                   && (!training || trainingTargets.includes(menuTerritory.id)) && (
@@ -378,18 +412,18 @@ function Skirmish({ gameConfig, onLeave, onRematch, matchNumber, onPracticeCompl
                 )}
                 {humanTurn && gamePhase === 'GAME_LOOP' && !pendingTransfer && !state.trainingNotice
                   && menuTerritory.owner === humanPlayerId && menuTerritory.isHeadquarters
-                  && ownAbility.id !== HQ_MUSTER && (!training || lesson?.action === 'call-drop') && (
+                  && (!training || lesson?.action === 'call-drop') && (
                   <button className="territory-wheel-sector territory-wheel-hq" title={ownAbility.description}
-                    disabled={Boolean(airdropUnavailable)} onClick={() => {
+                    disabled={Boolean(abilityUnavailable)} onClick={() => {
                       actions.useHQAbility();
                       setTerritoryMenu(null);
                     }}>
-                    <span>Call airdrop{airdropUnavailable && <small>{airdropUnavailable}</small>}</span>
+                    <span>{ownAbility.id === HQ_AIRDROP ? "Call airdrop" : ownAbility.name}{abilityUnavailable && <small>{abilityUnavailable}</small>}</span>
                   </button>
                 )}
                 {humanTurn && menuTerritory.owner === humanPlayerId && !isSetup && turnSubPhase === 'REINFORCE'
                   && !menuTerritory.isHeadquarters && !menuTerritory.isCommandPost
-                  && (!upgradeLesson || menuTerritory.id === lesson.highlight) && !menuTerritory.upgrade && (
+                  && (!upgradeLesson || menuTerritory.id === lesson.highlight) && menuBuilds.length > 0 && (
                     <BuildChoices key={menuTerritory.id} kinds={training ? menuBuilds.slice(0, 3) : menuBuilds}
                       territory={menuTerritory} state={state} race={playerRace}
                       onClose={() => setTerritoryMenu(null)}
@@ -444,7 +478,7 @@ function Skirmish({ gameConfig, onLeave, onRematch, matchNumber, onPracticeCompl
                     <label key={race.id}>
                       <input type="radio" name="practice-race" value={race.id}
                         checked={practiceRace === race.id} onChange={() => setPracticeRace(race.id)} />
-                      <RaceMascot raceId={race.id} />
+                      <RaceMascot raceId={race.portraitId || race.id} />
                       <span>{race.name}</span>
                     </label>
                   ))}
@@ -520,7 +554,7 @@ function Skirmish({ gameConfig, onLeave, onRematch, matchNumber, onPracticeCompl
                   style={{ '--owner': PLAYER_COLORS[playerColorMap[id]] }}>
                   <details>
                     <summary>
-                      <RaceMascot raceId={race.id} />
+                      <RaceMascot raceId={race.portraitId || race.id} />
                       <span className="commander-name">
                         <strong>{playerName(id)}</strong>
                         <span>{race.name}{id === humanPlayerId ? ' · ' + titleName(gameConfig?.commanderTitle) : ''}</span>
@@ -545,6 +579,7 @@ function Skirmish({ gameConfig, onLeave, onRematch, matchNumber, onPracticeCompl
             })}
           </section>
           <section className="match-orders" aria-label="Turn controls">
+            {iso && turnBar}
             {isFinished ? (
               <div className="match-action-row">
                 <strong>{winningPlayer === humanPlayerId ? 'Victory' : winningPlayer ? playerName(winningPlayer) + ' wins' : 'Draw'}</strong>
@@ -568,13 +603,13 @@ function Skirmish({ gameConfig, onLeave, onRematch, matchNumber, onPracticeCompl
                       <p>Round {supply.round}{supply.drops.length > 0
                         && ' \u00b7 ' + supply.drops.length + (supply.drops.length === 1 ? ' marked drop' : ' marked drops')}</p>
                       {inspectedDrop && <p className="match-muted">Hold this territory through round {inspectedDrop.dueRound} for +{inspectedDrop.armies} armies.</p>}
-                      {humanTurn && hasHQ && !pendingTransfer && ownAbility.id === HQ_MUSTER && (
+                      {humanTurn && hasHQ && !pendingTransfer && ownAbility.id !== HQ_AIRDROP && (
                         <button className="match-button" disabled={dropWait > 0} title={ownAbility.description}
                           onClick={actions.useHQAbility}>
-                          {dropWait ? 'Muster in ' + dropWait + (dropWait === 1 ? ' round' : ' rounds') : 'Use HQ Muster'}
+                          {dropWait ? ownAbility.name + ' in ' + dropWait + (dropWait === 1 ? ' round' : ' rounds') : 'Use ' + ownAbility.name + ' ' + ownAbility.glyph}
                         </button>
                       )}
-                      {humanTurn && hasHQ && ownAbility.id !== HQ_MUSTER && state.supplyDropsEnabled && (
+                      {humanTurn && hasHQ && ownAbility.id === HQ_AIRDROP && state.supplyDropsEnabled && (
                         <p className="match-muted">Right-click your HQ for Airdrop.</p>
                       )}
                     </div>
@@ -700,7 +735,7 @@ function BuildChoices({ kinds, territory, state, race, onClose, onBuild }) {
     return (
       <button className={'territory-wheel-sector territory-wheel-build-' + index} key={kind}
         disabled={!!blocked(kind)} title={upgrade.description} onClick={() => onBuild(kind)}>
-        <span>{art(kind)}<strong>{upgrade.name}</strong><small>{blocked(kind) || upgrade.cost + ' armies'}</small></span>
+        <span>{art(kind)}<strong>{territory.upgrade ? 'Upgrade to ' : ''}{upgrade.name}</strong><small>{blocked(kind) || upgrade.cost + ' armies'}</small>{territory.upgrade && <small>{upgrade.label}</small>}</span>
       </button>
     );
   });
@@ -767,7 +802,7 @@ function EnemyEffects({ territory, state, drop }) {
   if (upgrade === 'bastion') status = territory.militiaReady ? 'Ready' : 'Spent';
   const ability = getHQAbility(profile?.hqAbility);
   const wait = Math.max(0, (state.supply?.hqReady?.[owner] || 1) - (state.supply?.round || 1));
-  const abilityStatus = ability.id !== HQ_MUSTER && !state.supplyDropsEnabled ? 'Disabled' : wait ? 'Ready in ' + wait + ' rounds' : 'Ready';
+  const abilityStatus = ability.id === HQ_AIRDROP && !state.supplyDropsEnabled ? 'Disabled' : wait ? 'Ready in ' + wait + ' rounds' : 'Ready';
   const bonusKey = { ancient: 'ancientBonus', celestial: 'divinityBonus', steward: 'outpostBonus' }[race?.id];
   const forecast = bonusKey && state.gamePhase === 'GAME_LOOP' ? state.forecastFor(owner)[bonusKey] : null;
   const used = { seer: 'foresightUsed', specter: 'specterRecovered', mycelian: 'mycelianBonusUsed', vanguard: 'beachheadUsed' }[race?.id];

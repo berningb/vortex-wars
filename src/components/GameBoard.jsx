@@ -1,3 +1,4 @@
+import { terrainRender } from '../utils/terrainModels';
 import React, { useId, useMemo, useRef, useEffect, useState } from 'react';
 import { HexGrid, Layout, Hexagon, Text } from 'react-hexgrid';
 import { PLAYER_COLORS } from '../constants/playerColors';
@@ -66,7 +67,12 @@ function makeTerritoryPaths(edges) {
   }));
 }
 
-const GameBoard = ({ gameState, onHexClick, onInspectTerritory, onTerritoryMenu, menuTerritoryId, playerColorMap, mapSize, combatHighlight, combatPreview, decorative = false, raisedBoard = false, showTerrain = false, trainingTargets, trainingHighlight, revealTrainingPost = false, hideTrainingPost = false, fitZoom = 1 }) => {
+const landColor = {
+  plains:'#baa981', forest:'#65795a', hills:'#948c7b', farmland:'#b79b61',
+  marsh:'#708c7b', badlands:'#a77759', bridge:'#ab9b7e'
+};
+
+const GameBoard = ({ gameState, onHexClick, onInspectTerritory, onTerritoryMenu, menuTerritoryId, playerColorMap, mapSize, combatHighlight, combatPreview, decorative = false, raisedBoard = false, onViewChange, showTerrain = false, trainingTargets, trainingHighlight, revealTrainingPost = false, hideTrainingPost = false, fitZoom = 1 }) => {
   const { visualHexes, territories, selectedTerritoryId, playerProfiles, routes, supply } = gameState;
   const shownAttack = combatHighlight || combatPreview;
   const containerRef = useRef(null);
@@ -78,8 +84,10 @@ const GameBoard = ({ gameState, onHexClick, onInspectTerritory, onTerritoryMenu,
   
   // Zoom & Pan State
   const [raised, setRaised] = useState(raisedBoard);
-  const tabletop = decorative ? raisedBoard : raised;
-  const pitch = tabletop ? .74 : 1;
+  const tabletop = decorative || onViewChange ? raisedBoard : raised;
+  const scenic = tabletop || !!onViewChange;
+  const atlas = scenic && showTerrain && territories.some(t => t.terrain);
+  const pitch = tabletop ? (atlas ? .68 : .55) : 1;
   const [zoom, setZoom] = useState(fitZoom);
   const [pan, setPan] = useState({ x: 0, y: 0 });
   const [isDragging, setIsDragging] = useState(false);
@@ -127,7 +135,7 @@ const GameBoard = ({ gameState, onHexClick, onInspectTerritory, onTerritoryMenu,
       const positions = {};
       territories.forEach(t => {
           // Find all hexes for this territory
-          const tHexes = visualHexes.filter(h => h.territoryId === t.id);
+          const tHexes = visualHexes.filter(h => h.territoryId === t.id && h.passId == null);
           if (tHexes.length === 0) return;
           
           // 1. Calculate Geometric Centroid (Axial)
@@ -169,6 +177,28 @@ const GameBoard = ({ gameState, onHexClick, onInspectTerritory, onTerritoryMenu,
       });
       return positions;
   }, [visualHexes, territories]);
+
+  const land = useMemo(() => {
+    if (!atlas) return [];
+
+    return visualHexes.flatMap(hex => {
+      const t = territoryLookup[hex.territoryId];
+      if (!t || hex.water || hex.blocked) return [];
+      const pos = textPositions[t.id];
+      const hash = (Math.imul(hex.q,73856093) ^ Math.imul(hex.r,19349663)) >>> 0;
+      const x = Math.sqrt(3)*(hex.q + hex.r/2), y = 1.5*hex.r;
+      const dx = x - Math.sqrt(3)*(pos.q + pos.r/2), dy = y - pos.r*1.5;
+      const busy = (pos.units || t.isCommandPost || t.upgrade) && Math.hypot(dx,dy) < 1;
+      const kind = t.terrain || 'plains';
+      if (hex.passId != null || kind === 'bridge') {
+        return [{id:hex.id,x,y,visible:false,shade:.1,pass:true}];
+      }
+      const scale = (kind === 'hills' ? .94 : kind === 'plains' ? .56 : .74) * (.72 + (hash%19)/42);
+      const model = kind === 'farmland' && t.hexIds?.[0] !== hex.id ? 'fields' : kind;
+      return [{id:hex.id,kind:model,variant:hash%5,x,y,scale,visible:!busy && (kind!=='plains' || hash%4!==0),
+        shade: (hex.shade || 0)*.12 + (hash%23-11)*.003}];
+    }).sort((a,b) => a.y-b.y);
+  },[atlas,visualHexes,textPositions,territoryLookup]);
 
   // Calculate baseViewBox and hexSize to fit entire map
   useEffect(() => {
@@ -232,12 +262,11 @@ const GameBoard = ({ gameState, onHexClick, onInspectTerritory, onTerritoryMenu,
           if (isFinite(viewBoxX) && isFinite(viewBoxY) && isFinite(viewBoxWidth) && isFinite(viewBoxHeight) &&
               viewBoxWidth > 0 && viewBoxHeight > 0) {
               setBaseViewBox({ x: viewBoxX, y: viewBoxY, w: viewBoxWidth, h: viewBoxHeight });
-              // Reset zoom/pan on map change
-              setZoom(fitZoom);
-              setPan({ x: 0, y: 0 });
           }
       };
 
+      setZoom(fitZoom);
+      setPan({ x: 0, y: 0 });
       updateViewBox();
       const observer = new ResizeObserver(updateViewBox);
       observer.observe(containerRef.current);
@@ -313,22 +342,43 @@ const GameBoard = ({ gameState, onHexClick, onInspectTerritory, onTerritoryMenu,
   }, [visualHexes, hexMap, hexSize]);
 
   const territoryPaths = useMemo(() => makeTerritoryPaths(boundaryEdges), [boundaryEdges]);
+  // Assign neighboring territories different lightness levels, even for one owner.
+  const tones = useMemo(() => {
+    const neighbors = new Map();
+    for (const {territoryIds:[a,b]} of boundaryEdges) {
+      if (a == null || b == null) continue;
+      if (!neighbors.has(a)) neighbors.set(a,new Set());
+      if (!neighbors.has(b)) neighbors.set(b,new Set());
+      neighbors.get(a).add(b);
+      neighbors.get(b).add(a);
+    }
+    const result = new Map();
+    for (const [id, adjacent] of neighbors) {
+      const used = new Set([...adjacent].map(other => result.get(other)));
+      result.set(id, [0,1,2,3].find(n => !used.has(n)) ?? 2);
+    }
+    return result;
+  }, [boundaryEdges]);
   // Only the two forward-facing perimeter edges need vertical faces.
   const boardSides = useMemo(() => {
     if (!tabletop) return null;
-    const depth = hexSize * .48;
-    return boundaryEdges.map(({ x1, y1, x2, y2, territoryIds }, i) => {
-      if (territoryIds[1] != null || x2 - x1 < hexSize * .1) return null;
-      return (
-        <g key={i}>
-          <path d={`M${x1} ${y1} L${x2} ${y2} v${depth} L${x1} ${y1 + depth}Z`}
-            fill={y2 > y1 ? '#123261' : '#081c3d'} stroke="#04102a" strokeWidth={hexSize * .025} />
-          <line x1={x1} x2={x2} y1={y1 + depth * .8} y2={y2 + depth * .8}
-            stroke="#2683de" strokeWidth={hexSize * .045} />
-        </g>
-      );
-    });
-  }, [boundaryEdges, hexSize, tabletop]);
+    const depth = hexSize * (atlas ? .84 : 1.95);
+    // Project the stone along each face. Its vertical origin follows the coastline.
+    return boundaryEdges.filter(e => e.territoryIds[1] == null && e.x2 - e.x1 > hexSize * .1)
+      .sort((a,b) => a.y1 + a.y2 - b.y1 - b.y2)
+      .map(({x1,y1,x2,y2},i) => {
+        const slope = (y2-y1)/(x2-x1);
+        const width = x2-x1;
+        return <g key={i} transform={['matrix(1',slope,0,1,0,y1-slope*x1,')'].join(' ')}>
+          <rect x={x1-.25} width={width+.5} height={depth} fill={atlas ? '#584e40' : 'url(#'+boardId+'-cliff)'}/>
+          <rect x={x1-.25} width={width+.5} height={depth} fill={'url(#'+boardId+'-rockShade)'}/>
+          {slope < 0 && <rect x={x1} width={width} height={depth} fill="#000819" opacity=".29"/>}
+          <rect x={x1} width={width} height={hexSize*.17} fill="#06112b"/>
+          <path d={'M'+x1+' '+hexSize*.17+'H'+x2} stroke={atlas ? "#735f48" : "#468ad4"} strokeWidth={hexSize*.035}/>
+          <path d={'M'+x1+' '+depth+'H'+x2} stroke={atlas ? "#6a8990" : "#40d9ff"} strokeWidth={hexSize*.045}/>
+        </g>;
+      });
+  }, [boundaryEdges, hexSize, tabletop, boardId, atlas]);
   const outlinePath = territoryId => territoryPaths.get(territoryId) || '';
 
   // ZOOM & PAN HANDLERS
@@ -385,14 +435,14 @@ const GameBoard = ({ gameState, onHexClick, onInspectTerritory, onTerritoryMenu,
     
     // Zoom Logic: Center Zoom
     const currentW = baseViewBox.w / zoom;
-    const currentH = baseViewBox.h / zoom;
+    const currentH = (baseViewBox.h + (tabletop ? hexSize * 2.2 : 0)) / zoom;
     
     // Pan Logic
     const currentX = baseViewBox.x + (baseViewBox.w - currentW) / 2 - pan.x;
-    const currentY = baseViewBox.y + (baseViewBox.h - currentH) / 2 - pan.y;
+    const currentY = baseViewBox.y + (tabletop ? hexSize * 1.1 : 0) + (baseViewBox.h - currentH) / 2 - pan.y;
 
     return `${currentX} ${currentY * pitch} ${currentW} ${currentH * pitch}`;
-  }, [baseViewBox, zoom, pan, pitch]);
+  }, [baseViewBox, zoom, pan, pitch, tabletop, hexSize]);
 
 
   return (
@@ -410,7 +460,7 @@ const GameBoard = ({ gameState, onHexClick, onInspectTerritory, onTerritoryMenu,
     >
       {/* Zoom Controls Overlay */}
       {!decorative && <div className="board-controls">
-        <button aria-pressed={raised} onClick={() => setRaised(value => !value)}>Raised</button>
+        {!onViewChange && <button aria-pressed={raised} onClick={() => setRaised(value => !value)}>Raised</button>}
         <button aria-label="Zoom in" onClick={() => setZoom(z => Math.min(z + 0.5, 5))}>+</button>
         <button aria-label="Zoom out" onClick={() => setZoom(z => Math.max(z - 0.5, 0.5))}>−</button>
         <button onClick={() => { setZoom(fitZoom); setPan({x:0,y:0}); }}>Fit</button>
@@ -499,6 +549,38 @@ const GameBoard = ({ gameState, onHexClick, onInspectTerritory, onTerritoryMenu,
             })}
           </defs>
 
+          {atlas && <g pointerEvents="none" transform={'scale('+hexSize+')'}>
+            {visualHexes.filter(h => h.water).map(h =>
+              <path key={h.id} transform={'translate('+Math.sqrt(3)*(h.q+h.r/2)+' '+1.5*h.r+')'}
+                d="M0 -1L.866 -.5V.5L0 1L-.866 .5V-.5Z" fill="#3f6c7d" fillOpacity=".74" stroke="#3f6c7d" strokeWidth=".035"/>
+            )}
+          </g>}
+          {scenic && <g pointerEvents="none" opacity=".3">
+            {visualHexes.filter(hex => hex.water).map(hex =>
+              <ellipse key={hex.id} cx={hexSize*Math.sqrt(3)*(hex.q+hex.r/2)}
+                cy={hexSize*1.5*hex.r} rx={hexSize*1.4} ry={hexSize*1.4} fill={'url(#'+boardId+'-water)'}/>)}
+          </g>}
+          {scenic && <defs>
+            <radialGradient id={boardId+'-water'}>
+              <stop stopColor="#00cbff"/><stop offset="1" stopColor="#029cff" stopOpacity="0"/>
+            </radialGradient>
+            <linearGradient id={boardId+'-rockShade'} x2="0" y2="1">
+              <stop stopColor="#010614" stopOpacity=".84"/>
+              <stop offset=".42" stopColor="#081127" stopOpacity=".26"/>
+              <stop offset=".86" stopColor="#011e3a" stopOpacity=".56"/>
+              <stop offset="1" stopColor={atlas ? "#47717c" : "#009eff"} stopOpacity=".72"/>
+            </linearGradient>
+            {/* Fit a single uninterrupted material crop to each face. Mirroring
+                in world coordinates creates visible axes across unrelated tiles. */}
+            {['slate','stone','cliff'].map(name => (
+              <pattern key={name} id={boardId+'-'+name} width="1" height="1"
+                patternUnits="objectBoundingBox" viewBox="0 0 100 100"
+                preserveAspectRatio="xMidYMid slice" overflow="hidden">
+                <image href="/materials.png" width="204" height="204"
+                  x={name === 'cliff' ? -1 : -103} y={name === 'slate' ? -1 : -103}/>
+              </pattern>
+            ))}
+          </defs>}
           {tabletop && (
             <g pointerEvents="none" aria-hidden="true">
               <defs>
@@ -508,7 +590,7 @@ const GameBoard = ({ gameState, onHexClick, onInspectTerritory, onTerritoryMenu,
                   <stop offset="1" stopColor="#010a22" stopOpacity=".23" />
                 </linearGradient>
               </defs>
-              {boardSides}
+              <g style={{ filter:atlas ? 'drop-shadow(0 3px 3px #01091599)' : 'drop-shadow(0 4px 5px #079effaa)' }}>{boardSides}</g>
             </g>
           )}
           <g className="territory-fills" pointerEvents="none">
@@ -522,9 +604,15 @@ const GameBoard = ({ gameState, onHexClick, onInspectTerritory, onTerritoryMenu,
               const overlay = pattern?.skinId === 'territory-default' ? color : paint;
               return (
                 <g key={territory.id}>
-                  <path d={path} fill={terrain?.color || (tabletop && !territory.owner ? '#1c3b64' : paint)} fillRule="evenodd" />
-                  {tabletop && <path d={path} fill={`url(#${boardId}-bevel)`} fillRule="evenodd" />}
-                  {terrain && territory.owner > 0 && (
+                  <path d={path} fill={atlas ? landColor[territory.terrain] || landColor.plains : scenic ? 'url(#'+boardId+'-slate)' : terrain?.color || paint} fillRule="evenodd" />
+                  {atlas && <path d={path} fill={"url(#"+boardId+"-stone)"} fillOpacity=".28" fillRule="evenodd"/>}
+                  {scenic && !atlas && territory.owner > 0 && <>
+                    <path d={path} fill={'url(#'+boardId+'-stone)'} fillRule="evenodd"/>
+                    <path d={path} fill={overlay} style={{mixBlendMode:"multiply"}} fillOpacity=".94" fillRule="evenodd"/>
+                  </>}
+                  {atlas && pattern && pattern.skinId !== "territory-default" && <path d={path} fill={overlay} fillOpacity=".22" fillRule="evenodd"/>}
+                  {tabletop && !atlas && <path d={path} fill={`url(#${boardId}-bevel)`} fillRule="evenodd" />}
+                  {!scenic && terrain && territory.owner > 0 && (
                     <path d={path} fill={overlay} fillOpacity=".56" fillRule="evenodd" />
                   )}
                 </g>
@@ -532,9 +620,15 @@ const GameBoard = ({ gameState, onHexClick, onInspectTerritory, onTerritoryMenu,
             })}
           </g>
 
+          {atlas && <g pointerEvents="none" transform={'scale('+hexSize+')'}>
+            {land.map(cell => <path key={cell.id} transform={'translate('+cell.x+' '+cell.y+')'}
+              d="M0 -1L.866 -.5V.5L0 1L-.866 .5V-.5Z" stroke="#493f29" strokeOpacity=".22" strokeWidth=".032"
+              fill={cell.pass ? "#ccb994" : cell.shade>0 ? '#fff8cc' : '#43311b'} fillOpacity={cell.pass ? .6 : Math.abs(cell.shade)}/>)}
+          </g>}
           {/* Hit targets stay on the individual hexes. The artwork uses the territory outline. */}
           {visualHexes.map((hex, i) => {
             if (hex.water) {
+              if (scenic) return null;
               const waterColor = hex.water === 'lake' ? '#234557' : '#23485a';
               return <Hexagon key={hex.id} q={hex.q} r={hex.r} s={hex.s}
                 className="water-hex" style={{ fill: waterColor, stroke: waterColor, strokeWidth: '.5px', pointerEvents: 'none' }} />;
@@ -572,23 +666,27 @@ const GameBoard = ({ gameState, onHexClick, onInspectTerritory, onTerritoryMenu,
             );
           })}
           
-          {showTerrain && hexSize * zoom >= (tabletop ? 5 : 7) && <TerrainArtwork visualHexes={visualHexes} hexSize={hexSize} />}
+          {!scenic && showTerrain && hexSize * zoom >= (tabletop ? 5 : 7) && <TerrainArtwork visualHexes={visualHexes} hexSize={hexSize} />}
 
           {showTerrain && (
             <g className="terrain-ownership" pointerEvents="none">
-              {territories.filter(t => t.owner > 0 && TERRAIN[t.terrain]).map(territory => {
+              {territories.filter(t => atlas || (t.owner > 0 && TERRAIN[t.terrain])).map(territory => {
                 const path = territoryPaths.get(territory.id);
                 if (!path) return null;
                 const clipId = `${boardId}-ownership-${territory.id}`;
                 const color = getPlayerColor(territory.owner);
+                const tone = tones.get(territory.id) ?? 2;
                 return (
                   <g key={territory.id}>
                     <clipPath id={clipId}>
                       <path d={path} clipRule="evenodd" />
                     </clipPath>
-                    <path d={path} fill={color} fillRule="evenodd" fillOpacity=".13" />
+                    {territory.owner > 0 && <path d={path} fill={color} fillRule="evenodd" fillOpacity={atlas ? .39 : .13} />}
+                    {atlas && <path d={path} fill={tone % 2 ? '#fff6ca' : '#0c1724'} fillRule="evenodd"
+                      fillOpacity={[.18,.18,.035,.065][tone]}/>}
+
                     <path d={path} className="terrain-owner-edge" clipPath={`url(#${clipId})`}
-                      style={{ '--territory-owner': color }} />
+                      style={{ "--territory-owner": territory.owner ? color : "#fff0b7", strokeWidth: atlas ? (territory.owner ? 6 : 3) : undefined, opacity: territory.owner ? .8 : .46 }} />
                   </g>
                 );
               })}
@@ -605,21 +703,45 @@ const GameBoard = ({ gameState, onHexClick, onInspectTerritory, onTerritoryMenu,
           ))}
 
           {/* 2. Render Territory Perimeter Borders */}
-          <g stroke={tabletop ? '#071528' : '#374151'} strokeWidth={tabletop ? hexSize * .13 : 2} strokeLinecap="round" fill="none">
+          <g stroke={atlas ? "#39352c" : scenic ? '#04102b' : '#374151'} strokeWidth={atlas ? Math.min(2.3,Math.max(1.35,hexSize*.1)) : scenic ? hexSize * .11 : 2} strokeLinecap="round" fill="none">
               {boundaryEdges.map((edge, i) => (
-                  <line key={`edge-${i}`} x1={edge.x1} y1={edge.y1} x2={edge.x2} y2={edge.y2} className="pointer-events-none" />
+                  <line key={`edge-${i}`} vectorEffect={atlas ? "non-scaling-stroke" : undefined} x1={edge.x1} y1={edge.y1} x2={edge.x2} y2={edge.y2} className="pointer-events-none" />
               ))}
           </g>
           
-          {tabletop && <g fill="none" stroke="#89d9ff" strokeOpacity=".58" strokeWidth={hexSize * .045}
+          {tabletop && !atlas && <g fill="none" stroke="#89d9ff" strokeOpacity=".58" strokeWidth={hexSize * .045}
             transform={`translate(0 ${hexSize * .06})`} pointerEvents="none">
             {territories.map(t => <path key={t.id} d={outlinePath(t.id)} />)}
+          </g>}
+          {atlas && <g pointerEvents="none" aria-hidden="true">
+            <defs>
+              <radialGradient id={boardId+'-contact'}>
+                <stop stopColor="#020917" stopOpacity=".53"/>
+                <stop offset=".57" stopColor="#020917" stopOpacity=".22"/>
+                <stop offset="1" stopColor="#020917" stopOpacity="0"/>
+              </radialGradient>
+            </defs>
+            <defs>
+              {Array.from(new Set(land.filter(c=>c.visible).map(c=>c.kind+'-'+c.variant))).map(key=>{
+                const [kind,v] = key.split('-');
+                return <image key={key} id={boardId+key} href={terrainRender(kind,Number(v),tabletop)}
+                  width="3" height="3" x="-1.5" y="-1.65"/>;
+              })}
+            </defs>
+            {land.filter(c=>c.visible).map(({id,kind,variant,x,y,scale}) => {
+              const size = hexSize * scale;
+              const height = size / pitch;
+              return <g key={id} transform={'translate('+x*hexSize+' '+y*hexSize+')'}>
+                <ellipse cx={size*.12} cy={size*.08} rx={size*.9} ry={size*.59} opacity={kind==="plains" ? .46 : .86} fill={'url(#'+boardId+'-contact)'}/>
+                <use href={'#'+boardId+kind+'-'+variant} transform={'scale('+size+' '+height+')'}/>
+              </g>;
+            })}
           </g>}
           <MapRouteArtwork routes={routes} boundaryEdges={boundaryEdges} hexSize={hexSize} />
 
           {territories.filter(territory => territory.isCommandPost && (!trainingTargets || (gameState.openingPhase === 'done' && !hideTrainingPost))).map(territory => (
             <path key={`post-${territory.id}`} d={outlinePath(territory.id)} className="territory-outline"
-              stroke="#e9c682" strokeWidth="2.5" strokeDasharray="5 4" />
+              stroke="#ffdc84" style={{filter:"drop-shadow(0 0 3px #ffab16)"}} strokeWidth="2.5" strokeDasharray="5 4" />
           ))}
 
           {(trainingTargets?.length ? trainingTargets : [trainingHighlight]).filter(id => id != null).map(id => (
@@ -628,7 +750,7 @@ const GameBoard = ({ gameState, onHexClick, onInspectTerritory, onTerritoryMenu,
               stroke="#ffe6a4" strokeWidth="4" />
           ))}
           <path d={outlinePath(menuTerritoryId ?? hoveredTerritoryId)} className="territory-outline" stroke="#ffe6a4" opacity={menuTerritoryId == null ? .65 : 1} strokeWidth="2" />
-          <path d={outlinePath(selectedTerritoryId)} className="territory-outline" stroke="#f4efe5" strokeWidth="2" />
+          <path d={outlinePath(selectedTerritoryId)} className="territory-outline" stroke="#ffdb76" style={{filter:"drop-shadow(0 0 4px #ff971c)"}} strokeWidth="3" />
           {shownAttack && (
             <g key={shownAttack.rollId ?? 'preview'} className="territory-combat" data-preview={!combatHighlight}
               pointerEvents="none" aria-hidden="true">
@@ -642,10 +764,6 @@ const GameBoard = ({ gameState, onHexClick, onInspectTerritory, onTerritoryMenu,
             </g>
           )}
 
-          {territories.filter(t => t.terrain === 'bridge').map(territory => (
-            <path key={territory.id} d={outlinePath(territory.id)} className="territory-outline"
-              stroke="#f3ca8b" strokeWidth="2" strokeDasharray="3 2" />
-          ))}
           {supply?.drops.map(drop => {
             const pos = textPositions[drop.territoryId];
             if (!pos) return null;
@@ -667,9 +785,9 @@ const GameBoard = ({ gameState, onHexClick, onInspectTerritory, onTerritoryMenu,
           {/* 4. Render Unit Counts */}
           {Object.entries(textPositions).map(([tId, pos]) => {
             if (!territoryLookup[tId]?.isCommandPost || (trainingTargets && (gameState.openingPhase !== 'done' || hideTrainingPost))) return null;
-            const scale = hexSize / (tabletop && decorative ? 14 : 22);
+            const scale = hexSize / (scenic ? 10 : 22);
             const shiftX = pos.units > 0 ? -hexSize * 0.62 : 0;
-            const shiftY = pos.units > 0 ? -hexSize * 0.58 : -hexSize * 0.05;
+            const shiftY = pos.units > 0 ? -hexSize * (scenic ? 1.52 : .58) : -hexSize * .05;
             return (
               <Hexagon key={`post-flag-${tId}`} q={pos.q} r={pos.r} s={pos.s} className="pointer-events-none fill-transparent stroke-none">
                 {revealTrainingPost && <circle className="training-post-impact" r={hexSize * .7}
@@ -691,11 +809,13 @@ const GameBoard = ({ gameState, onHexClick, onInspectTerritory, onTerritoryMenu,
               const profile = playerProfiles && playerProfiles[pos.owner];
               const upgrade = TERRITORY_UPGRADES[territoryLookup[Number(tId)]?.upgrade];
               const emblem = profile?.race?.emblem;
-              const size = hexSize * 1.15;
+              const size = hexSize * (atlas ? 1.24 : scenic ? 1.5 : 1.15);
               const shape = profile?.selectedSkins?.shape;
 
               return (
                   <Hexagon key={`text-${tId}`} q={pos.q} r={pos.r} s={pos.s} className="pointer-events-none fill-transparent stroke-none">
+                      <g transform={tabletop ? "scale(1 1.28)" : undefined}>
+                      {scenic && <ellipse cy={size*.19} rx={size*.54} ry={size*.49} fill="#010618" stroke="#98713a" strokeWidth={size*.04}/>}
                       {emblem ? (
                         <ArmyBadge emblem={emblem} raceId={profile.race.id} count={pos.units} shape={shape}
                           color={getPlayerColor(pos.owner)} size={size} x={-size / 2} y={-size / 2} />
@@ -710,6 +830,7 @@ const GameBoard = ({ gameState, onHexClick, onInspectTerritory, onTerritoryMenu,
                         />
                       )}
 
+                      </g>
                       {upgrade && (
                         <g>
                           <title>{upgrade.name + ' / ' + upgrade.description}</title>
