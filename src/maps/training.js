@@ -60,10 +60,10 @@ export const TRAINING_CONFIG = {
 };
 
 const OPENING_VOICES = {
-  human: ["We need a foothold. Take that highlighted camp across the map.", "Secure the highlighted flank. Then we push outward."],
-  celestial: ["Let the light take root. Claim the camp glowing across the map.", "Carry the light to the highlighted territory. Our reach is growing."],
-  cyborg: ["Opening analyzed. Acquire the highlighted camp across the map.", "Next expansion plotted. Secure the highlighted territory."],
-  swarm: ["The brood needs ground! Claim the glowing camp across the map.", "Spread! Take the glowing territory and keep the brood moving."]
+  human: "We need a foothold. Take that highlighted camp across the map.",
+  celestial: "Let the light take root. Claim the camp glowing across the map.",
+  cyborg: "Opening analyzed. Acquire the highlighted camp across the map.",
+  swarm: "The brood needs ground! Claim the glowing camp across the map."
 };
 
 export const PRACTICE_RACE_IDS = Object.keys(OPENING_VOICES);
@@ -163,13 +163,17 @@ export function practiceLesson(state, started, postSeen = true) {
     }
     if (!wing) return {
       step: 1, title: 'Select a starting spot', terrain: 'plains', targets: practiceClaimTargets(state.territories, state.humanPlayerId),
-      text: voice[0]
+      text: voice
     };
     const [target] = practiceClaimTargets(state.territories, state.humanPlayerId);
     const empty = state.territories.find(t => t.id === target);
     return {
       step: 1, title: 'Take the ' + empty.name.toLowerCase(), target: empty.id, terrain: empty.terrain,
-      text: voice[1]
+      text: {
+        forest: 'These woods are worth taking. When we attack from here, we get +1 on our highest die. Claim the highlighted woods.',
+        hills: 'Let us take those mountains. Even one army up there rolls two defense dice. An attacker has to beat both to take it.',
+        farmland: 'Take the highlighted fields. They count double toward our connected supply, so holding them helps us bring in more troops.'
+      }[empty.terrain]
     };
   }
   if (state.gamePhase === 'SETUP_HQ' && !postSeen) return {
@@ -184,11 +188,15 @@ export function practiceLesson(state, started, postSeen = true) {
     step: 2, title: 'Build up your garrison', target: campId,
     text: 'Click ' + camp.name + ' to add one army at a time. Watch the number on the badge rise. Starting armies left: ' + state.playerArmies[state.humanPlayerId] + '.'
   };
+  if (state.turnSubPhase === 'REINFORCE' && woods && !woods.upgrade) return {
+    step: 3, title: 'Upgrade the woods', highlight: woodsId, action: 'practice-upgrade',
+    text: 'Right-click the highlighted woods and choose a Depot for troops, a Watchtower for defense, or a Timber Road for supply.'
+  };
   if (state.turnSubPhase === 'REINFORCE') return {
     step: 3, title: 'Your turn to reinforce', target: campId,
     text: (woods?.upgrade
-      ? 'Your ' + (woods.upgrade === 'depot' ? 'Depot will send one army here next turn. ' : 'Watchtower activates next turn. ')
-      : 'Your woods have four armies for a practice upgrade. Right-click the woods to build a Depot or Watchtower. ')
+      ? 'Your ' + (woods.upgrade === 'depot' ? 'Depot will send one army here next turn. ' : woods.upgrade === 'watchtower' ? 'Watchtower activates next turn. ' : 'Timber Road adds supply starting next turn. ')
+      : '')
       + 'Place your reinforcements on ' + camp.name + '. You get 3 per turn plus 1 for every 3 supply in your best connected group. Armies left: ' + state.reinforcementsAvailable + '.'
   };
   if (state.turnSubPhase === 'SPOILS') return {
@@ -201,7 +209,7 @@ export function practiceLesson(state, started, postSeen = true) {
   if (state.lastCombatResult?.conquest) {
     if (!state.supply.drops.some(crate => crate.commander === state.humanPlayerId)) return {
       step: 6, title: 'Call an HQ airdrop', highlight: campId, action: 'call-drop',
-      text: 'Use your HQ to call an airdrop. It lands on a random contested territory, pays ten armies at the end of next round, and has a five-round cooldown.'
+      text: 'Right-click your HQ and choose Call airdrop. It lands on a random contested territory, pays ten armies at the end of next round, and has a five-round cooldown.'
     };
     const crown = state.territories.find(t => t.id === 2);
     const source = camp.units >= crown.units ? campId : crown.id;

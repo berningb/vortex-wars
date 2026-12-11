@@ -1,10 +1,11 @@
+import { campaignStrategy } from '../utils/campaignStrategy';
 import { useState, useEffect, useRef } from 'react';
 import { generateMap } from '../utils/mapGenerator';
 import { RACES } from '../constants/races';
 import { territoryAdjacency } from '../utils/mapRoutes';
 import { TERRAIN } from '../utils/terrain';
-import { connectedDepots, TERRITORY_UPGRADES, upgradeBlock } from '../utils/territoryUpgrades';
-import { resolveCombatRoll } from '../utils/combatDice';
+import { buildingSupply, territoryBuilds, connectedDepots, TERRITORY_UPGRADES, upgradeBlock } from '../utils/territoryUpgrades';
+import { mountainAttackMinimum, resolveCombatRoll } from '../utils/combatDice';
 import {
   readSetupRules,
   canClaimTerritory,
@@ -71,10 +72,25 @@ const friendlyWithin = (sourceId, owner, steps, territories, adjacency) => {
 
 const fortifyTargets = (source, raceId, territories, adjacency) => {
   const targets = friendlyWithin(source.id, source.owner, raceId === 'nomad' ? 3 : 1, territories, adjacency);
-  if (raceId !== 'nomad' || source.terrain !== 'plains') return targets;
-
-  const plains = territories.filter(t => t.terrain === 'plains');
-  return [...new Set([...targets, ...friendlyWithin(source.id, source.owner, 4, plains, adjacency)])];
+  if (raceId !== 'nomad') return targets;
+  const destinations = new Set(targets);
+  const extendRoute = (land, limit) => {
+    const reachable = friendlyWithin(source.id, source.owner, limit, land, adjacency);
+    for (const id of reachable) destinations.add(id);
+    const camps = land.filter(t => t.owner === source.owner && t.upgrade === 'relay');
+    for (const camp of camps) {
+      if (camp.id !== source.id && !reachable.includes(camp.id)) continue;
+      const distance = camp.id === source.id ? 0 : Array.from({ length: limit }, (_, i) => i + 1)
+        .find(steps => friendlyWithin(source.id, source.owner, steps, land, adjacency).includes(camp.id));
+      for (const id of friendlyWithin(camp.id, source.owner, limit + 1 - distance, land, adjacency)) {
+        destinations.add(id);
+      }
+    }
+  };
+  extendRoute(territories, 3);
+  if (source.terrain === 'plains') extendRoute(territories.filter(t => t.terrain === 'plains'), 4);
+  destinations.delete(source.id);
+  return [...destinations];
 };
 
 function recordMycelianConquest(raceState, player, terrain) {
@@ -123,7 +139,8 @@ const getConnectedTerritoryTotals = (player, allTerritories, adjacencyMap) => {
     while (stack.length > 0) {
       const current = stack.pop();
       currentGroupSize++;
-      supply += TERRAIN[owned.get(current).terrain]?.supply ?? 1;
+      const territory = owned.get(current);
+      supply += (TERRAIN[territory.terrain]?.supply ?? 1) + buildingSupply(territory, allTerritories, adjacencyMap);
       const neighbors = adjacencyMap[current] || [];
       for (const neighborId of neighbors) {
         if (owned.has(neighborId) && !visited.has(neighborId)) {
@@ -155,7 +172,9 @@ function reinforcementTotals(player, state, raceState) {
   const outpostBonus = raceId === 'steward' && outposts >= 2 ? 1 : 0;
   return {
     base: BASE_REINFORCEMENT, territoryBonus, bestSupply, ancientBonus, divinityBonus, outpostBonus,
-    depotBonus: connectedDepots(player, state.territories, state.adjacencyMap).length,
+    depotBonus: connectedDepots(player, state.territories, state.adjacencyMap).reduce((sum, id) => (
+      sum + TERRITORY_UPGRADES[state.territories.find(t => t.id === id).upgrade].income
+    ), 0),
     total: BASE_REINFORCEMENT + territoryBonus + ancientBonus + divinityBonus + outpostBonus
   };
 }
@@ -235,6 +254,8 @@ export const useGameLogic = (config, { autoplay = false, suspendAutoplay = false
   const runAIRef = useRef(() => {});
   const timeoutRef = useRef(() => {});
   const expiredTurnRef = useRef(null);
+  const matchTotals = useRef({});
+  const [finalStats, setFinalStats] = useState(null);
   const combatRollRef = useRef(0);
   const losingStreakRef = useRef(null);
   const raceStateRef = useRef(freshRaceState());
@@ -394,6 +415,11 @@ export const useGameLogic = (config, { autoplay = false, suspendAutoplay = false
     setGameStartTime(now);
     setTurnStartTime(now);
     expiredTurnRef.current = null;
+    matchTotals.current = Object.fromEntries(playerIds.map(id => [id, {
+      attacks: 0, captures: 0, losses: 0, turns: 0
+    }]));
+    setFinalStats(null);
+    setElapsedTime(0);
     combatRollRef.current = 0;
     losingStreakRef.current = null;
     raceStateRef.current = freshRaceState();
@@ -430,6 +456,9 @@ export const useGameLogic = (config, { autoplay = false, suspendAutoplay = false
   };
 
   const endMatch = (winner, message) => {
+    setElapsedTime(Math.max(0, Math.floor((Date.now() - gameStartTime) / 1000)));
+    setTimeLeft(null);
+    setFinalStats(matchTotals.current);
     setGamePhase(PHASES.GAME_OVER);
     setWinnerId(winner ?? null);
     setPendingTransfer(null);
@@ -464,6 +493,7 @@ export const useGameLogic = (config, { autoplay = false, suspendAutoplay = false
 
     losingStreakRef.current = null;
     const rs = raceStateRef.current;
+    matchTotals.current[player].turns++;
     const breakdown = reinforcementTotals(player, s, rs);
     const { total: totalReinforcements, ancientBonus, divinityBonus, outpostBonus } = breakdown;
     roundRef.current = { battles: 0, conquests: 0 };
@@ -502,8 +532,14 @@ export const useGameLogic = (config, { autoplay = false, suspendAutoplay = false
       ? s.territories.find(t => t.owner === player && t.terrain === 'forest') : null;
     const nextTerritories = s.territories.map(t => {
       if (t.id === practiceDepotSite?.id) return { ...t, units: Math.max(t.units, 4) };
-      if (depots.has(t.id)) return { ...t, units: t.units + 1 };
-      if (t.owner === player && t.upgrade === 'watchtower') return { ...t, watchtowerReady: true };
+      if (t.owner !== player) return t;
+      if (t.justCaptured || t.newFront) t = { ...t, newFront: !!t.justCaptured, justCaptured: false };
+      if (!t.upgrade) return t;
+      if (t.upgrade === 'bastion') return { ...t, militiaReady: true };
+      const upgrade = TERRITORY_UPGRADES[t.upgrade];
+      if (depots.has(t.id)) return { ...t, units: t.units + upgrade.income, firstDelivery: false };
+      if (upgrade?.reroll) return { ...t, watchtowerReady: true, guardActivated: true };
+      if (upgrade?.attack) return { ...t, upgradeAttack: upgrade.attack };
       return t;
     });
     setTerritories(nextTerritories);
@@ -901,6 +937,22 @@ export const useGameLogic = (config, { autoplay = false, suspendAutoplay = false
     commit({ territories: nextTerritories });
   };
 
+  const buildUpgrade = (id, kind, player) => {
+    const s = latestRef.current;
+    const territory = s.territories.find(t => t.id === id);
+    const upgrade = TERRITORY_UPGRADES[kind];
+    if (pausedAt.current !== null || s.trainingNotice || !upgrade
+      || s.currentPlayer !== player || territory?.owner !== player
+      || s.gamePhase !== PHASES.GAME_LOOP || s.turnSubPhase !== SUB_PHASES.REINFORCE
+      || upgradeBlock(territory, kind, builtThisTurn.current, s.territories, raceIdOf(s.playerProfiles, player))) return;
+    builtThisTurn.current = true;
+    const next = s.territories.map(t => t.id === id
+      ? { ...t, units: t.units - upgrade.cost, upgrade: kind, watchtowerReady: false, firstDelivery: kind === 'beachDepot', militiaReady: kind === 'bastion' } : t);
+    setTerritories(next);
+    commit({ territories: next });
+    pushLog(labelFor(player) + ' built a ' + upgrade.name + ' on ' + territory.name + '.');
+  };
+
   const handleAttack = (sourceId, targetId, attacker) => {
     const s = latestRef.current;
     if (s.gamePhase !== PHASES.GAME_LOOP || s.turnSubPhase !== SUB_PHASES.ATTACK) return;
@@ -911,8 +963,13 @@ export const useGameLogic = (config, { autoplay = false, suspendAutoplay = false
     if (source.owner !== attacker || source.units <= 1) return;
     if (target.owner === attacker || !s.adjacencyMap[sourceId]?.includes(targetId)) return;
 
-    raceStateRef.current.attackedSinceLastReinforce[attacker] = true;
     const attackerRace = raceIdOf(s.playerProfiles, attacker);
+    const minimum = mountainAttackMinimum(target, attackerRace);
+    if (source.units < minimum) {
+      if (attacker === s.humanPlayerId) pushLog('Bring at least ' + minimum + ' armies to attack a lone mountain defender.');
+      return;
+    }
+    raceStateRef.current.attackedSinceLastReinforce[attacker] = true;
     const defenderRace = raceIdOf(s.playerProfiles, target.owner);
 
     if (target.units === 0 || target.owner === 0) {
@@ -946,6 +1003,9 @@ export const useGameLogic = (config, { autoplay = false, suspendAutoplay = false
       random: config?.training ? () => rehearsal[practiceDie++] ?? .1 : Math.random
     });
     const { attLoss, defLoss, armorSaved, overwhelmSaved } = dice;
+    matchTotals.current[attacker].attacks++;
+    matchTotals.current[attacker].losses += attLoss;
+    matchTotals.current[target.owner].losses += defLoss;
     if (dice.foresight) rs.foresightUsed[attacker] = true;
     losingStreakRef.current = { sourceId, targetId, count: dice.nextLosingStreak };
 
@@ -956,6 +1016,7 @@ export const useGameLogic = (config, { autoplay = false, suspendAutoplay = false
     const defender = target.owner;
 
     if (newDefUnits <= 0) {
+      matchTotals.current[attacker].captures++;
       roundRef.current = {
         battles: roundRef.current.battles,
         conquests: roundRef.current.conquests + 1
@@ -998,7 +1059,7 @@ export const useGameLogic = (config, { autoplay = false, suspendAutoplay = false
           conquest: true,
           headquarters: target.isHeadquarters,
           headquartersBonus: target.isHeadquarters && target.units === 2 && !TERRAIN[target.terrain]?.defenseThreshold,
-          mountainBonus: target.terrain === 'hills' && target.units === 2,
+          mountainBonus: target.terrain === 'hills' && target.units <= 2,
           mycelianBonus,
           beachhead,
           forestBonus: attackerRace === 'mycelian' && target.terrain === 'forest',
@@ -1016,12 +1077,14 @@ export const useGameLogic = (config, { autoplay = false, suspendAutoplay = false
     }
     const nextTerritories = s.territories.map(t => {
       if (t.id === sourceId) return { ...t, units: newAttUnits };
-      if (t.id === targetId) return { ...t, units: newDefUnits, watchtowerReady: t.watchtowerReady && !dice.watchtowerReroll };
+      if (t.id === targetId) return { ...t, units: newDefUnits, militiaReady: t.militiaReady && !dice.militiaSaved, watchtowerReady: t.watchtowerReady && !dice.watchtowerReroll };
       return t;
     });
     const notes = [
       dice.comebackTriggered ? 'Comeback won a comparison' : null,
-      dice.watchtowerReroll ? 'Watchtower rerolled a 1' : null,
+      dice.militiaSaved ? 'Bastion militia absorbed one loss' : null,
+      dice.watchtowerReroll ? 'Defense upgrade rerolled a die' : null,
+      dice.mountainLastStand ? 'Mountain defender survived' : null,
       armorSaved ? 'Armor held' : null,
       overwhelmSaved ? 'Overwhelm' : null
     ].filter(Boolean);
@@ -1043,7 +1106,7 @@ export const useGameLogic = (config, { autoplay = false, suspendAutoplay = false
       conquest: false,
       headquarters: target.isHeadquarters,
       headquartersBonus: target.isHeadquarters && target.units === 2 && !TERRAIN[target.terrain]?.defenseThreshold,
-      mountainBonus: target.terrain === 'hills' && target.units === 2,
+      mountainBonus: target.terrain === 'hills' && target.units <= 2,
       mycelianBonus,
       beachhead,
       forestBonus: false,
@@ -1191,6 +1254,7 @@ export const useGameLogic = (config, { autoplay = false, suspendAutoplay = false
     const s = latestRef.current;
     if (s.currentPlayer !== botId) return;
     if (s.playerProfiles[botId] && s.playerProfiles[botId].isBot === false) return;
+    const strategy = config?.campaignRank > 0 ? campaignStrategy(s, botId, config.campaignRank) : null;
 
     if (s.gamePhase === PHASES.SETUP_HQ) {
       confirmHeadquarters(true);
@@ -1208,7 +1272,10 @@ export const useGameLogic = (config, { autoplay = false, suspendAutoplay = false
         advanceOpenSelection(botId, s.territories);
         return;
       }
-      handleSetupSelection(ids[Math.floor(Math.random() * ids.length)], botId);
+      const pick = strategy
+        ? ids.reduce((best, id) => strategy.claim(id) > strategy.claim(best) ? id : best)
+        : ids[Math.floor(Math.random() * ids.length)];
+      handleSetupSelection(pick, botId);
       return;
     }
 
@@ -1216,7 +1283,9 @@ export const useGameLogic = (config, { autoplay = false, suspendAutoplay = false
       if ((s.playerArmies[botId] || 0) <= 0) return;
       const myTerrs = s.territories.filter(t => t.owner === botId);
       if (myTerrs.length === 0) return;
-      myTerrs.sort((a, b) => a.units - b.units || Number(b.isHeadquarters) - Number(a.isHeadquarters));
+      myTerrs.sort((a, b) => strategy
+        ? strategy.reinforce(b) - strategy.reinforce(a)
+        : a.units - b.units || Number(b.isHeadquarters) - Number(a.isHeadquarters));
       handleDistribution(myTerrs[0].id, botId);
       return;
     }
@@ -1247,8 +1316,23 @@ export const useGameLogic = (config, { autoplay = false, suspendAutoplay = false
       if (s.turnSubPhase === SUB_PHASES.REINFORCE) useHQAbility(botId);
       if (s.reinforcementsAvailable <= 0) return;
       const owned = getBotFront(s, botId);
+      if (!builtThisTurn.current && s.turnSubPhase === SUB_PHASES.REINFORCE) {
+        const race = raceIdOf(s.playerProfiles, botId);
+        for (const { territory, exposed } of owned) {
+          const options = territoryBuilds(territory.terrain, race).filter(kind =>
+            !upgradeBlock(territory, kind, false, s.territories, race) &&
+            territory.units - TERRITORY_UPGRADES[kind].cost >= (exposed ? 4 : 2));
+          const choice = options.find(kind => TERRITORY_UPGRADES[kind].race) ||
+            options.find(kind => exposed ? TERRITORY_UPGRADES[kind].reroll : TERRITORY_UPGRADES[kind].supply);
+          if (choice) {
+            buildUpgrade(territory.id, choice, botId);
+            return;
+          }
+        }
+      }
       const threatenedHQ = owned.find(entry => entry.territory.isHeadquarters && entry.pressure > 0);
       const front = owned.filter(entry => entry.exposed).sort((a, b) => b.territory.units - a.territory.units);
+      if (strategy) front.sort((a, b) => strategy.reinforce(b.territory) - strategy.reinforce(a.territory));
       const target = threatenedHQ || front[0] || owned[0];
       if (target) placeReinforcement(target.territory.id, botId);
       return;
@@ -1256,18 +1340,27 @@ export const useGameLogic = (config, { autoplay = false, suspendAutoplay = false
 
     if (s.turnSubPhase === SUB_PHASES.ATTACK) {
       const myTerrs = s.territories.filter(t => t.owner === botId && t.units > 1);
+      let bestAttack = null;
       for (const t of myTerrs) {
         const targets = (s.adjacencyMap[t.id] || [])
           .map(nid => s.territories.find(x => x.id === nid))
           .filter(n => n && n.owner !== botId);
         for (const target of targets) {
-          if (target.owner === 0 || target.units === 0 || t.units > target.units + 1) {
-            handleAttack(t.id, target.id, botId);
-            return;
+          if (t.units >= mountainAttackMinimum(target, raceIdOf(s.playerProfiles, botId))
+            && (target.owner === 0 || target.units === 0 || t.units > target.units + 1)) {
+            if (!strategy) {
+              handleAttack(t.id, target.id, botId);
+              return;
+            }
+            const score = strategy.attack(t, target);
+            if (score > 0 && (!bestAttack || score > bestAttack.score)) {
+              bestAttack = { from: t.id, to: target.id, score };
+            }
           }
         }
       }
-      goToFortify();
+      if (bestAttack) handleAttack(bestAttack.from, bestAttack.to, botId);
+      else goToFortify();
       return;
     }
 
@@ -1310,7 +1403,7 @@ export const useGameLogic = (config, { autoplay = false, suspendAutoplay = false
   }, [currentPlayer, gamePhase, turnSubPhase, reinforcementsAvailable, territories, paused, autoplay, suspendAutoplay, playerProfiles, config?.training, trainingNotice]);
 
   useEffect(() => {
-    if (paused || autoplay || config?.training) return;
+    if (paused || autoplay || config?.training || gamePhase === PHASES.GAME_OVER) return;
     const tick = () => {
       if (pausedAt.current !== null) return;
       const current = latestRef.current;
@@ -1386,7 +1479,8 @@ export const useGameLogic = (config, { autoplay = false, suspendAutoplay = false
       transferIds = fortifyTargets(selected, raceIdOf(playerProfiles, humanPlayerId), territories, adjacencyMap);
     }
     if (turnSubPhase === SUB_PHASES.ATTACK) {
-      claimableIds = (adjacencyMap[selected.id] || []).filter(id => territories.some(t => t.id === id && t.owner !== humanPlayerId));
+      claimableIds = (adjacencyMap[selected.id] || []).filter(id => territories.some(t => t.id === id
+        && t.owner !== humanPlayerId && selected.units >= mountainAttackMinimum(t, raceIdOf(playerProfiles, humanPlayerId))));
     }
     if (turnSubPhase === SUB_PHASES.FORTIFY) {
       claimableIds = transferIds;
@@ -1411,6 +1505,9 @@ export const useGameLogic = (config, { autoplay = false, suspendAutoplay = false
       reinforcementsAvailable,
       reinforcementBreakdown,
       builtThisTurn: builtThisTurn.current,
+      adjacencyMap,
+      raceStatus: raceStateRef.current,
+      forecastFor: player => reinforcementTotals(player, latestRef.current, raceStateRef.current),
       reinforcementForecast: gamePhase === PHASES.GAME_LOOP
         ? reinforcementTotals(humanPlayerId, latestRef.current, raceStateRef.current) : null,
       roundStats,
@@ -1418,6 +1515,7 @@ export const useGameLogic = (config, { autoplay = false, suspendAutoplay = false
       playerProfiles,
       lastCombatResult,
       elapsedTime,
+      finalStats,
       timeLeft,
       awaitingPlacement,
       setupRules,
@@ -1437,21 +1535,7 @@ export const useGameLogic = (config, { autoplay = false, suspendAutoplay = false
     actions: {
       handleTerritoryClick,
       confirmHeadquarters: () => confirmHeadquarters(),
-      buildTerritoryUpgrade: (id, kind) => {
-        const s = latestRef.current;
-        const territory = s.territories.find(t => t.id === id);
-        const upgrade = TERRITORY_UPGRADES[kind];
-        if (pausedAt.current !== null || s.trainingNotice || !upgrade
-          || s.currentPlayer !== s.humanPlayerId || territory?.owner !== s.humanPlayerId
-          || s.gamePhase !== PHASES.GAME_LOOP || s.turnSubPhase !== SUB_PHASES.REINFORCE
-          || upgradeBlock(territory, upgrade, builtThisTurn.current)) return;
-        builtThisTurn.current = true;
-        const next = s.territories.map(t => t.id === id
-          ? { ...t, units: t.units - upgrade.cost, upgrade: kind, watchtowerReady: false } : t);
-        setTerritories(next);
-        commit({ territories: next });
-        pushLog('Built a ' + upgrade.name + ' on ' + territory.name + '.');
-      },
+      buildTerritoryUpgrade: (id, kind) => buildUpgrade(id, kind, humanPlayerId),
       pause,
       resume,
       nextPhase,
