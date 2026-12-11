@@ -4,7 +4,7 @@ import { generateMap } from '../utils/mapGenerator';
 import { RACES } from '../constants/races';
 import { territoryAdjacency } from '../utils/mapRoutes';
 import { TERRAIN } from '../utils/terrain';
-import { buildingSupply, territoryBuilds, connectedDepots, TERRITORY_UPGRADES, upgradeBlock } from '../utils/territoryUpgrades';
+import { buildingSupply, nextTerritoryBuilds, connectedDepots, TERRITORY_UPGRADES, upgradeBlock } from '../utils/territoryUpgrades';
 import { mountainAttackMinimum, resolveCombatRoll } from '../utils/combatDice';
 import {
   readSetupRules,
@@ -109,6 +109,15 @@ function getBotFront(state, player) {
     const pressure = Math.max(0, ...enemies.map(enemy => enemy.units - territory.units));
     return { territory, exposed: enemies.length > 0, pressure };
   });
+}
+
+function deliverySites(state, player, type) {
+  const holdings = getBotFront(state, player).sort((a,b) => a.territory.units - b.territory.units);
+  if (!holdings.length) return [];
+  if (type === 'pilot' || type === 'hq-network') return holdings.slice(0,3).map(entry => entry.territory.id);
+  if (type === 'veteran' || type === 'hq-relief') return [(holdings.find(entry => entry.exposed) || holdings[0]).territory.id];
+  const hq = holdings.find(entry => entry.territory.isHeadquarters);
+  return [(type !== 'hq-reserve' && hq || holdings.at(-1)).territory.id];
 }
 
 const freshRaceState = () => ({
@@ -381,9 +390,10 @@ export const useGameLogic = (config, { autoplay = false, suspendAutoplay = false
       } else if (pid === humanPlayerId) {
         race = RACES.find(r => r.id === (config?.playerRace || 'human')) || RACES[0];
       } else {
-        const availableRaces = RACES.filter(r => !r.isLocked);
+        const availableRaces = RACES.filter(r => !r.isLocked && !r.baseRace);
         race = training ? RACES.find(r => r.id === 'cyborg') : availableRaces[Math.floor(Math.random() * availableRaces.length)];
       }
+      if (race.baseRace) race = { ...race, portraitId: race.id, id: race.baseRace };
       profiles[pid] = {
         id: pid,
         isBot: autoplay || pid !== humanPlayerId,
@@ -528,9 +538,12 @@ export const useGameLogic = (config, { autoplay = false, suspendAutoplay = false
 
     builtThisTurn.current = false;
     const depots = new Set(connectedDepots(player, s.territories, s.adjacencyMap));
+    const variant = s.playerProfiles[player].race.portraitId;
+    const sites = firstTurn && variant ? deliverySites(s, player, variant) : [];
     const practiceDepotSite = config?.training && player === s.humanPlayerId && firstTurn
       ? s.territories.find(t => t.owner === player && t.terrain === 'forest') : null;
     const nextTerritories = s.territories.map(t => {
+      if (sites.includes(t.id)) t = { ...t, units: t.units + (variant === 'pilot' ? 1 : variant === 'veteran' ? 2 : 3) };
       if (t.id === practiceDepotSite?.id) return { ...t, units: Math.max(t.units, 4) };
       if (t.owner !== player) return t;
       if (t.justCaptured || t.newFront) t = { ...t, newFront: !!t.justCaptured, justCaptured: false };
@@ -574,13 +587,14 @@ export const useGameLogic = (config, { autoplay = false, suspendAutoplay = false
 
     const ability = getHQAbility(s.playerProfiles[player]?.hqAbility);
     const nextSupply = { ...supply, hqReady: { ...supply.hqReady, [player]: supply.round + HQ_ABILITY_COOLDOWN } };
-    if (ability.id === HQ_MUSTER) {
-      const nextTerritories = s.territories.map(t => t.id === hq.id ? { ...t, units: t.units + ability.armies } : t);
+    if (ability.id !== HQ_AIRDROP) {
+      const recipients = deliverySites(s, player, ability.id);
+      const nextTerritories = s.territories.map(t => recipients.includes(t.id) ? { ...t, units: t.units + ability.armies } : t);
       setTerritories(nextTerritories);
       commit({ territories: nextTerritories });
       updateSupply(nextSupply);
       if (config?.training) updateTrainingNotice({ kind: 'hq-muster', id: hq.id });
-      pushLog(labelFor(player) + ' used Muster to add ' + ability.armies + ' armies to their HQ.');
+      pushLog(labelFor(player) + ' used ' + ability.name + ' to add ' + (ability.armies * recipients.length) + ' armies.');
       return true;
     }
 
@@ -950,7 +964,7 @@ export const useGameLogic = (config, { autoplay = false, suspendAutoplay = false
       ? { ...t, units: t.units - upgrade.cost, upgrade: kind, watchtowerReady: false, firstDelivery: kind === 'beachDepot', militiaReady: kind === 'bastion' } : t);
     setTerritories(next);
     commit({ territories: next });
-    pushLog(labelFor(player) + ' built a ' + upgrade.name + ' on ' + territory.name + '.');
+    pushLog(labelFor(player) + (territory.upgrade ? ' upgraded to ' : ' built a ') + upgrade.name + ' on ' + territory.name + '.');
   };
 
   const handleAttack = (sourceId, targetId, attacker) => {
@@ -1319,7 +1333,7 @@ export const useGameLogic = (config, { autoplay = false, suspendAutoplay = false
       if (!builtThisTurn.current && s.turnSubPhase === SUB_PHASES.REINFORCE) {
         const race = raceIdOf(s.playerProfiles, botId);
         for (const { territory, exposed } of owned) {
-          const options = territoryBuilds(territory.terrain, race).filter(kind =>
+          const options = nextTerritoryBuilds(territory, race).filter(kind =>
             !upgradeBlock(territory, kind, false, s.territories, race) &&
             territory.units - TERRITORY_UPGRADES[kind].cost >= (exposed ? 4 : 2));
           const choice = options.find(kind => TERRITORY_UPGRADES[kind].race) ||
